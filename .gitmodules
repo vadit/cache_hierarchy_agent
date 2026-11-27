@@ -1,0 +1,3 @@
+[submodule "ChampSim_CacheHierarchy"]
+	path = ChampSim_CacheHierarchy
+	url = https://github.com/vadit/ChampSim_CacheHierarchy.git
