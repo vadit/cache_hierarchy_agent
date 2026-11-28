@@ -1,0 +1,68 @@
+# Search run: unaware arm, seed 2.
+# All four runs (aware/unaware x seeds 1/2) are identical except for `name`, `arm` and `seed`; keep it that way so the
+# comparison is an ablation. Paths are relative to the repository root.
+
+name = "unaware_s2"
+arm = "unaware"                 # "aware": may use champsim::hierarchy_view; "unaware": LLC-local information only
+seed = 2                 # selects parents; the LLM's own randomness is not seeded
+mode = "inclusive"
+
+champsim = "ChampSim_CacheHierarchy"
+runs_dir = "runs"
+
+# The candidate's ChampSim configuration is this one with the LLC (and L2) policy replaced
+base_config = "ChampSim_CacheHierarchy/experiments/baseline/configs/bl07_incl_l2lru512k_llclru.json"
+
+# Baseline results, used for normalisation (LRU/LRU) and for the seed policies' scores.
+# If your baseline results live in another clone, point this at that clone's results directory.
+baseline_results = "ChampSim_CacheHierarchy/experiments/baseline/results"
+baseline_config = "bl07_incl_l2lru512k_llclru"
+
+# Written by `python -m harness split`; fix the split before the first search and never change it
+search_traces = "splits/search.txt"
+heldout_traces = "splits/heldout.txt"
+
+# Same windows as the baseline matrix
+warmup = 50000000
+sim = 100000000
+
+[llm]
+model = "protected.gemini-2.5-flash-lite"   # list choices with `python -m harness models`; use the same model for all four runs
+analyzer_model = ""                         # empty: same model; a cheaper model is fine for the short analyses
+temperature = 0.8
+max_output_tokens = 8192
+budget_calls = 250                          # per run, across resumes; a stop is safe, rerun to continue
+budget_tokens = 0
+analyze = true
+
+[search]
+generations = 8
+candidates_per_generation = 8
+crossover_probability = 0.25
+elite_probability = 0.5
+elite_size = 3
+history_size = 12
+static_repairs = 1
+build_repairs = 2
+storage_budget_kib = 32                     # about Mockingjay's metadata at a 2 MB, 16-way LLC
+l2_policies = ["lru", "srrip"]
+
+[executor]
+kind = "slurm"
+max_concurrent = 100
+sbatch_args = []                            # e.g. ["--account=123456"] if your allocation requires it
+poll_seconds = 60
+timeout_hours = 12
+build_jobs = 8
+build_prefix = ""                           # e.g. "srun -c 8 --mem=16G -t 01:00:00" to compile on a compute node
+
+# Seed policies, scored from their existing baseline results (not re-simulated)
+[seeds]
+lru = "bl07_incl_l2lru512k_llclru"
+srrip = "bl08_incl_l2lru512k_llcsrrip"
+ship = "bl19_incl_l2lru512k_llcship"
+
+# Baselines shown next to the best candidates on the held-out traces
+[evaluate]
+compare = ["bl07_incl_l2lru512k_llclru", "bl08_incl_l2lru512k_llcsrrip", "bl19_incl_l2lru512k_llcship",
+           "bl11_incl_l2lru512k_llcqbs_lru", "bl12_incl_l2lru512k_llcqbs_srrip", "bl20_incl_l2lru512k_llcqbs_ship"]
