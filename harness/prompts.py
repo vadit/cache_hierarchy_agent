@@ -81,9 +81,14 @@ def rules(budget_bits, allowed_l2, arm):
   prefix their names with {PLACEHOLDER}_ (other global names can clash with existing policies at link time).
 - Allowed includes: {", ".join(includes)}.
 - No file or network I/O, no threads, no access to cache internals or other levels{"" if arm == "aware" else ""}.
-- Added state must fit in {budget_bits} bits ({budget_bits // 8192} KiB). Count every per-block field (bits x NUM_SET x NUM_WAY),
-  table, counter and register, and declare the total in STORAGE_BITS with a short breakdown. (A 4-bit-per-block LRU stack is
-  4 x 32768 = 131072 bits; you may use fewer bits per block than the reference code if you account for them.)
+- Added state must fit in {budget_bits} bits ({budget_bits // 8192} KiB). List every hardware structure your policy adds
+  (per-block fields, tables, counters, registers) in the STORAGE table; the harness sums entries x bits_per_entry and
+  that sum is what is checked against the budget. A per-block field has NUM_SET x NUM_WAY entries (32768 at the LLC).
+  (A 4-bit-per-block LRU stack is 32768 entries x 4 bits = 131072 bits; you may use fewer bits per block than the
+  reference code if you account for them.) reads_per_access / writes_per_access are the average number of times the
+  structure is read / written per LLC access (e.g. a per-block RRPV field read across the set in find_victim and written
+  on hits and fills: reads 1, writes 1; a PC-indexed predictor read on every access and trained on evictions: reads 1,
+  writes 0.5). They feed an energy estimate, so be realistic rather than exact.
 - The code is compiled as C++17 with g++ (-O3 -Wall -Wextra). It must be deterministic and fast: it runs on every LLC access.
 - Also choose the L2 replacement policy, one of: {", ".join(allowed_l2)}.'''
 
@@ -100,7 +105,9 @@ view.upper_rereferenced(addr)  // true if an upper-level copy has had a demand h
 ```
 Typical use is on candidate victims (`current_set[w].address`) or the incoming block (`full_addr`). Note that a block that was
 just filled into the LLC is also resident in the L2 right after the fill. In hardware each query is a message to the L2 (and the
-re-reference signal needs one bit per L2/L1 block), so prefer a small number of queries per eviction.'''
+re-reference signal needs one bit per L2/L1 block), so prefer a small number of queries per eviction. Every query is
+counted and reported per trace as "Upper-level queries PKI" (queries per thousand instructions), and that message traffic
+is part of the policy's reported cost.'''
     return '''## Information available
 The policy may only use information local to the LLC: the accesses it sees, the blocks in the set, and its own state. It has no
 visibility into the L2 or L1 caches.'''
@@ -116,11 +123,16 @@ def format_baselines(baselines):
 def format_candidate(c, label, show_code=True):
     s = c.get('score') or {}
     parts = [f'### {label}: {c["id"]}', f'Idea: {c.get("idea") or "(seed policy)"}', f'L2 policy: {c.get("l2_policy", "lru")}']
+    if c.get('storage_bits', -1) >= 0:
+        parts.append(f'Storage: {c["storage_bits"]} bits ({c["storage_bits"] / 8192:.1f} KiB)')
     if s.get('fitness') is not None:
         parts.append(f'Fitness (geomean speedup over LRU): {s["fitness"]:.4f}; worst trace {s["worst_trace"]} at {s["worst_speedup"]:.3f}')
-        rows = ['| Trace | Speedup | LLC demand MPKI | L2 demand MPKI | Back-invalidations PKI |', '|---|---|---|---|---|']
+        queries = any(v.get('llc_hier_queries_pki', 0) > 0 for v in s['per_trace'].values())
+        head = '| Trace | Speedup | LLC demand MPKI | L2 demand MPKI | Back-invalidations PKI |' + (' Upper-level queries PKI |' if queries else '')
+        rows = [head, '|' + '---|' * (head.count('|') - 1)]
         for stem, v in s['per_trace'].items():
-            rows.append(f'| {stem} | {v["speedup"]:.3f} | {v["llc_demand_mpki"]:.2f} | {v["l2_demand_mpki"]:.2f} | {v["llc_back_inval_pki"]:.2f} |')
+            row = f'| {stem} | {v["speedup"]:.3f} | {v["llc_demand_mpki"]:.2f} | {v["l2_demand_mpki"]:.2f} | {v["llc_back_inval_pki"]:.2f} |'
+            rows.append(row + (f' {v.get("llc_hier_queries_pki", 0):.1f} |' if queries else ''))
         parts.append('\n'.join(rows))
     if c.get('insight'):
         parts.append(f'Analysis of this result: {c["insight"]}')
@@ -145,8 +157,14 @@ OUTPUT_FORMAT = f'''Respond in exactly this format:
 
 IDEA: <two to four sentences: what the policy does and why it should beat the parent(s)>
 L2_POLICY: <lru or srrip>
-STORAGE_BITS: <integer total bits of added state>
-STORAGE_BREAKDOWN: <one line per structure, e.g. "2-bit RRPV per block: 2 x 32768 = 65536">
+STORAGE:
+```json
+[
+  {{"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1}},
+  {{"name": "PSEL counter", "entries": 1, "bits_per_entry": 10, "reads_per_access": 1, "writes_per_access": 0.05}}
+]
+```
+(one object per added structure; integer literals for entries and bits_per_entry, no expressions)
 
 ```cpp
 // FILE: {PLACEHOLDER}.h

@@ -281,6 +281,7 @@ class Evaluator:
                 'llc_demand_mpki': r['llc_demand_mpki'],
                 'l2_demand_mpki': r['l2_demand_mpki'],
                 'llc_back_inval_pki': r['llc_back_inval_pki'],
+                'llc_hier_queries_pki': r.get('llc_hier_queries_pki', 0.0),
             }
         complete = len(per_trace) == len(self.stems)
         speedups = [v['speedup'] for v in per_trace.values()]

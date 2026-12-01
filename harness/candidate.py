@@ -40,7 +40,8 @@ ALLOWED_CACHE_MEMBERS = {'NUM_SET', 'NUM_WAY', 'NAME', 'OFFSET_BITS', 'bypass_al
 # Identifiers that reach cache internals, other levels, or the outside world; forbidden in both arms
 FORBIDDEN_IDENTIFIERS = {
     # other levels and cache internals
-    'upper_caches', 'lower_cache', 'upper_holds_block', 'upper_holds_dirty', 'upper_block_rereferenced', 'back_invalidate',
+    'upper_caches', 'lower_cache', 'upper_holds_block', 'upper_holds_dirty', 'upper_block_rereferenced', 'query_upper_resident',
+    'query_upper_rereferenced', 'back_invalidate',
     'returns_only_to_upper_caches', 'upper_levels', 'lower_level', 'lower_translate', 'get_set_span', 'sim_stats', 'roi_stats',
     'inflight_tag_check', 'inflight_writes', 'translation_stash', 'MSHR', 'repl_module_pimpl', 'pref_module_pimpl',
     # escape hatches and I/O
@@ -54,8 +55,9 @@ FORBIDDEN_MEMBER_ACCESS = re.compile(r'(?:->|\.)\s*block\b')  # the cache's bloc
 class ParsedResponse:
     idea: str = ''
     l2_policy: str = ''
-    storage_bits: int = -1
-    storage_breakdown: str = ''
+    storage_bits: int = -1          # computed by the harness from the storage table (authoritative)
+    storage_declared_bits: int = -1  # the model's own STORAGE_BITS total, if given (checked for consistency)
+    storage_table: list = field(default_factory=list)
     header: str = ''
     source: str = ''
     errors: list = field(default_factory=list)
@@ -91,6 +93,96 @@ def strip_comments_and_strings(code):
 
 FENCE = re.compile(r'```[ \t]*([\w+#.-]*)[ \t]*\n(.*?)```', re.S)
 
+STORAGE_FIELDS = ('name', 'entries', 'bits_per_entry', 'reads_per_access', 'writes_per_access')
+MAX_STORAGE_STRUCTURES = 32
+
+
+def _is_json_block(lang, body):
+    return lang == 'json' or (not lang and body.lstrip()[:1] in '[{' and not re.search(r'#\s*include|\bclass\b', body))
+
+
+def _row(name, entries, bits, reads, writes):
+    return {'name': name, 'entries': entries, 'bits_per_entry': bits, 'bits': entries * bits,
+            'reads_per_access': float(reads), 'writes_per_access': float(writes)}
+
+
+def seed_storage(module, num_set=2048, num_way=16):
+    """Hardware storage of the seed policies, in the same table format the candidates declare, for the cost analysis.
+
+    These describe a hardware implementation, not ChampSim's software one (which keeps e.g. 64-bit timestamps for LRU
+    and full addresses in the SHiP sampler). SHiP follows ChampSim's parameters: 1 in 8 sets sampled at 2048 sets
+    (msl::get_sample_rate), 16K-entry 3-bit SHCT, 14-bit signatures; the sampler tag is taken as 16 partial bits.
+    """
+    blocks = num_set * num_way
+    way_bits = max(1, (num_way - 1).bit_length())
+    if module == 'lru':
+        return [_row('LRU stack position per block', blocks, way_bits, 1, 1)]
+    if module == 'srrip':
+        return [_row('RRPV per block', blocks, 2, 1, 1)]
+    if module == 'ship':
+        sampled = num_set // 8 * num_way
+        return [_row('RRPV per block', blocks, 2, 1, 1),
+                _row('Sampler (valid, used, 16-bit tag, 14-bit signature, LRU)', sampled, 1 + 1 + 16 + 14 + way_bits, 0.125, 0.125),
+                _row('SHCT (3-bit counters)', 16384, 3, 1, 0.1)]
+    return []
+
+
+def parse_storage_table(body):
+    """Validate the JSON storage table. Returns (normalised rows, total bits, errors).
+
+    Each row is one hardware structure: entries x bits_per_entry bits, read and written on average reads_per_access /
+    writes_per_access times per LLC access. The rows are what the post-hoc CACTI cost analysis consumes, so the total
+    the harness computes from them is the authoritative storage figure.
+    """
+    import json
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as e:
+        return [], -1, [f'the STORAGE table is not valid JSON ({e.msg} at line {e.lineno})']
+    if isinstance(data, dict) and isinstance(data.get('structures'), list):
+        data = data['structures']
+    if not isinstance(data, list) or not data:
+        return [], -1, ['the STORAGE table must be a non-empty JSON list of structures']
+    if len(data) > MAX_STORAGE_STRUCTURES:
+        return [], -1, [f'the STORAGE table lists {len(data)} structures; at most {MAX_STORAGE_STRUCTURES} are allowed']
+    rows, errors, total = [], [], 0
+    for i, r in enumerate(data):
+        where = f'STORAGE entry {i + 1}'
+        if not isinstance(r, dict):
+            errors.append(f'{where} is not a JSON object')
+            continue
+        missing = [k for k in STORAGE_FIELDS if k not in r]
+        if missing:
+            errors.append(f'{where} is missing {", ".join(missing)}')
+            continue
+        name = str(r['name']).strip()
+        ints = {}
+        for k in ('entries', 'bits_per_entry'):
+            v = r[k]
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                errors.append(f'{where} ({name}): {k} must be a positive integer literal, got {v!r}')
+            ints[k] = v
+        rates = {}
+        for k in ('reads_per_access', 'writes_per_access'):
+            v = r[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 or v > 1024:
+                errors.append(f'{where} ({name}): {k} must be a number between 0 and 1024, got {v!r}')
+            rates[k] = v
+        if not name:
+            errors.append(f'{where}: name is empty')
+        if isinstance(ints['bits_per_entry'], int) and ints['bits_per_entry'] > 4096:
+            errors.append(f'{where} ({name}): bits_per_entry {ints["bits_per_entry"]} is implausibly large; split it up')
+        if errors:
+            continue
+        bits = ints['entries'] * ints['bits_per_entry']
+        total += bits
+        rows.append({'name': name, 'entries': ints['entries'], 'bits_per_entry': ints['bits_per_entry'], 'bits': bits,
+                     'reads_per_access': float(rates['reads_per_access']),
+                     'writes_per_access': float(rates['writes_per_access'])})
+    if errors:
+        return [], -1, errors
+    return rows, total, []
+
 
 def parse_response(text):
     """Extract the metadata fields and the two code files from an LLM response."""
@@ -103,11 +195,19 @@ def parse_response(text):
     m = re.search(r'^\s*\**STORAGE_BITS\**\s*:\s*\**\s*`?([\d,_ ]+)', text, re.M | re.I)
     if m:
         digits = re.sub(r'[,_ ]', '', m.group(1))
-        p.storage_bits = int(digits) if digits else -1
-    m = re.search(r'^\s*\**STORAGE_BREAKDOWN\**\s*:\s*\**\s*(.+?)(?=```|\Z)', text, re.S | re.M | re.I)
-    p.storage_breakdown = m.group(1).strip() if m else ''
+        p.storage_declared_bits = int(digits) if digits else -1
 
     blocks = [(lang.lower(), body) for lang, body in FENCE.findall(text)]
+    json_blocks = [body for lang, body in blocks if _is_json_block(lang, body)]
+    blocks = [(lang, body) for lang, body in blocks if not _is_json_block(lang, body)]
+    if json_blocks:
+        p.storage_table, p.storage_bits, errs = parse_storage_table(json_blocks[0])
+        p.errors.extend(errs)
+    else:
+        p.errors.append('missing the STORAGE table (a ```json block listing every added hardware structure)')
+    if p.storage_bits >= 0 and p.storage_declared_bits >= 0 and p.storage_declared_bits != p.storage_bits:
+        p.errors.append(f'STORAGE_BITS says {p.storage_declared_bits} but the STORAGE table adds up to {p.storage_bits} bits '
+                        '(entries x bits_per_entry summed over all rows); make them agree')
     for _, body in blocks:
         first = body.lstrip().splitlines()[0] if body.strip() else ''
         named = re.match(r'\s*//\s*FILE\s*:\s*(\S+)', first, re.I)
@@ -126,8 +226,6 @@ def parse_response(text):
         p.errors.append('missing the source file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.cc)')
     if not p.idea:
         p.errors.append('missing the IDEA: line')
-    if p.storage_bits < 0:
-        p.errors.append('missing the STORAGE_BITS: line (an integer number of bits of added state)')
     return p
 
 
@@ -210,7 +308,7 @@ def check_policy(header, source, arm, storage_bits, budget_bits, l2_policy, allo
                           'for policies without it, so insertion code placed there never runs)')
 
     if storage_bits < 0:
-        violations.append('STORAGE_BITS was not declared')
+        violations.append('the storage table was not declared')
     elif budget_bits and storage_bits > budget_bits:
         violations.append(f'declared storage of {storage_bits} bits exceeds the budget of {budget_bits} bits ({budget_bits // 8192} KiB)')
 

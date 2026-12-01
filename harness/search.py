@@ -95,7 +95,8 @@ class Run:
                 raise FileNotFoundError(f'seed {module}: baseline {config} has no results for {", ".join(score["missing"])}')
             self.save({'id': cid, 'generation': 0, 'status': 'evaluated', 'seed_of': module, 'baseline_config': config,
                        'idea': f'The repository {module} policy (baseline {config}).', 'l2_policy': 'lru',
-                       'header': header, 'source': source, 'score': score, 'parents': []})
+                       'header': header, 'source': source, 'score': score, 'parents': [],
+                       'storage_table': (table := cand.seed_storage(module)), 'storage_bits': sum(r['bits'] for r in table)})
 
     def _task(self):
         with open(self.cfg['base_config']) as f:
@@ -151,7 +152,7 @@ class Run:
         parsed = cand.parse_response(text)
         rec['response_text'] = text
         rec.update({'idea': parsed.idea, 'l2_policy': parsed.l2_policy, 'storage_bits': parsed.storage_bits,
-                    'storage_breakdown': parsed.storage_breakdown, 'header': parsed.header, 'source': parsed.source})
+                    'storage_table': parsed.storage_table, 'header': parsed.header, 'source': parsed.source})
         if parsed.errors:
             return parsed.errors
         return cand.check_policy(parsed.header, parsed.source, self.cfg['arm'], parsed.storage_bits, self.budget_bits,

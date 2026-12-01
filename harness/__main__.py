@@ -76,8 +76,7 @@ def cmd_run(args):
     sys.exit(Run(cfg).run())
 
 
-def cmd_status(args):
-    cfg = config_mod.load(args.config)
+def load_records(cfg):
     cand_dir = os.path.join(cfg['run_dir'], 'candidates')
     if not os.path.isdir(cand_dir):
         raise SystemExit(f'{cfg["run_dir"]} has no candidates yet')
@@ -87,6 +86,34 @@ def cmd_status(args):
         if os.path.exists(p):
             with open(p) as f:
                 recs.append(json.load(f))
+    return recs
+
+
+def cmd_costs(args):
+    """Write the hardware-cost inputs of every evaluated candidate: one row per storage structure (for CACTI), plus
+    the candidate's fitness and mean upper-level query rate on the search traces."""
+    import csv
+    cfg = config_mod.load(args.config)
+    recs = [r for r in load_records(cfg) if r['status'] == 'evaluated']
+    out = args.out or os.path.join(cfg['run_dir'], 'costs.csv')
+    fields = ['run', 'arm', 'candidate', 'fitness', 'storage_bits', 'mean_hier_queries_pki', 'structure', 'entries',
+              'bits_per_entry', 'bits', 'reads_per_access', 'writes_per_access']
+    with open(out, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in sorted(recs, key=lambda r: -r['score']['fitness']):
+            per = r['score']['per_trace'].values()
+            q = sum(v.get('llc_hier_queries_pki', 0.0) for v in per) / max(1, len(per))
+            base = {'run': cfg['name'], 'arm': cfg['arm'], 'candidate': r['id'], 'fitness': f'{r["score"]["fitness"]:.5f}',
+                    'storage_bits': r.get('storage_bits', ''), 'mean_hier_queries_pki': f'{q:.3f}'}
+            for s in r.get('storage_table') or [{}]:
+                w.writerow({**base, 'structure': s.get('name', ''), **{k: s.get(k, '') for k in fields[7:]}})
+    print(f'{len(recs)} evaluated candidates written to {out}')
+
+
+def cmd_status(args):
+    cfg = config_mod.load(args.config)
+    recs = load_records(cfg)
 
     print(f'Run {cfg["name"]} ({cfg["arm"]}, {cfg["mode"]}, seed {cfg["seed"]})\n')
     print(f'{"gen":>4} {"cands":>6} {"valid":>6} {"best":>8}  statuses')
@@ -206,6 +233,11 @@ def main():
     p.add_argument('config')
     p.add_argument('--top', type=int, default=10)
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser('costs', help='export storage tables and query rates for the cost analysis')
+    p.add_argument('config')
+    p.add_argument('--out', help='output CSV (default: runs/<name>/costs.csv)')
+    p.set_defaults(func=cmd_costs)
 
     p = sub.add_parser('heldout', help='evaluate the best candidates on the held-out traces')
     p.add_argument('config')

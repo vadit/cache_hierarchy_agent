@@ -43,6 +43,30 @@ whitelist, a ban on I/O and casts that escape the type system, and the declared 
 LLM reaching for internals, not an adversary, so every candidate's code is kept for inspection. Declared storage is
 checked against the budget but not measured from the code.
 
+### Hardware cost data
+
+Each response declares its added state as a JSON table, one row per hardware structure:
+
+```json
+[{"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1}]
+```
+
+The harness sums `entries x bits_per_entry` itself and checks that total against the budget. A malformed table, or one
+that disagrees with an optional `STORAGE_BITS` line, is sent back for repair. The seeds get hand-written tables for a
+hardware implementation (`candidate.seed_storage`): LRU 128 Kbit, SRRIP 64 Kbit, SHiP 256 Kbit (exactly the 32 KiB
+budget). The read/write rates are the model's estimates and only feed an energy figure.
+
+Every `hierarchy_view` query is counted by the LLC (`hierarchy queries resident` / `rereferenced` in the JSON stats, and
+`llc_hier_queries_pki` in the scores), so the aware arm's message traffic is measured, not declared. The aware arm's
+`upper_rereferenced` also needs one reuse bit per L2/L1 block. That cost sits outside the LLC budget and is reported
+separately.
+
+```bash
+python3 -m harness costs configs/aware_s1.toml   # runs/<name>/costs.csv: one row per structure, with fitness and query PKI
+```
+
+`costs.csv` is the input for a post-hoc CACTI estimate (area and energy per structure). CACTI is not run inside the loop.
+
 Candidates must define `replacement_cache_fill`. ChampSim only calls `update_replacement_state` on fills for policies
 that define it, so a policy without it has insertion code that never runs. (This is why the repository's SRRIP inserts
 at the distant position: see "Known issues".)
