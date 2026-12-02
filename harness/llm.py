@@ -59,6 +59,9 @@ def _estimate_tokens(text):
     return max(1, len(text) // 4)
 
 
+USER_AGENT = 'cache-hierarchy-agent/1.0 (urllib)'
+
+
 class ChatClient:
     """
     Minimal chat-completions client with retries, a call/token budget and a JSONL log.
@@ -90,11 +93,19 @@ class ChatClient:
         req = urllib.request.Request(self.endpoint + path, data=data, method=method)
         req.add_header('Authorization', f'Bearer {self.api_key}')
         req.add_header('Content-Type', 'application/json')
+        req.add_header('Accept', 'application/json')
+        # The endpoint sits behind a proxy that rejects Python's default "Python-urllib/3.x" user agent with a 403.
+        req.add_header('User-Agent', USER_AGENT)
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             return json.loads(resp.read().decode())
 
     def list_models(self):
-        result = self._request('GET', '/api/models')
+        try:
+            result = self._request('GET', '/api/models')
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors='replace')[:500]
+            hint = ' (check TAMUS_AI_CHAT_API_KEY)' if e.code in (401, 403) else ''
+            raise LLMError(f'GET /api/models failed: HTTP {e.code}{hint}: {detail}') from e
         models = result.get('data', result) if isinstance(result, dict) else result
         return sorted(m.get('id', str(m)) if isinstance(m, dict) else str(m) for m in models)
 

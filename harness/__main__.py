@@ -250,7 +250,11 @@ def main():
     p.set_defaults(func=cmd_build_batch)
 
     args = parser.parse_args()
-    args.func(args)
+    from .llm import LLMError
+    try:
+        args.func(args)
+    except LLMError as e:
+        raise SystemExit(f'error: {e}')
 
 
 if __name__ == '__main__':
