@@ -1,0 +1,52 @@
+IDEA: The parent's SRRIP+SHIP victim selection picks the *first* way with maxRRPV without distinguishing whether that block actually earned demand hits in the LLC. Since `reused` is a free per-block bit already tracked by ChampSim, we use it at eviction time: among tied candidates at maxRRPV, prefer evicting one that has *never* been reused in the LLC over one that has, falling back to the first maxRRPV way only if all tied candidates were reused. This protects blocks with proven LLC-level demand reuse from being evicted purely due to tie-breaking order, reducing unnecessary inclusion-driven back-invalidations on traces like mcf/lbm/wrf where ties at maxRRPV are common. The SHIP sampler now stores truncated address/ip tags instead of full addresses to fit the storage budget.
+
+L2_POLICY: lru
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Sampler entries (tag+ip_tag+valid+used+lru)", "entries": 2560, "bits_per_entry": 26, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT counters", "entries": 16381, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_SHIP_H
+#define REPLACEMENT_SHIP_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/bits.h"
+#include "msl/fwcounter.h"
+#include "msl/stat_methods.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
+
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SHCT_SIZE = 16384;
+  static constexpr unsigned SHCT_PRIME = 16381;
+  static constexpr unsigned SHCT_MAX = 7;
+
+  // Truncated tag widths for the SHIP sampler, chosen to fit the storage budget.
+  static constexpr unsigned SAMPLE_TAG_BITS = 10;
+  static constexpr unsigned SAMPLE_IP_BITS = 8;
+  static constexpr unsigned SAMPLE_LRU_BITS = 6;
+  static constexpr uint32_t SAMPLE_TAG_MASK = (1u << SAMPLE_TAG_BITS) - 1;
+  static constexpr uint32_t SAMPLE_IP_MASK = (1u << SAMPLE_IP_BITS) - 1;
+  static constexpr uint32_t SAMPLE_LRU_MASK = (1u << SAMPLE_LRU_BITS) - 1;
+
+  // sampler structure (narrow, truncated tags only)
+  class SAMPLER_class
+  {
+  public:
+    bool valid = false;
+    bool used = false;
+    uint16_t addr_tag

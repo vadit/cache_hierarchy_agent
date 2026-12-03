@@ -27,7 +27,7 @@ warmup = 50000000
 sim = 100000000
 
 [llm]
-model = "protected.gemini-2.5-flash-lite"   # list choices with `python -m harness models`; use the same model for all four runs
+model = "protected.Claude-Sonnet-5"   # list choices with `python -m harness models`; use the same model for all four runs
 analyzer_model = ""                         # empty: same model; a cheaper model is fine for the short analyses
 temperature = 0.8
 max_output_tokens = 8192

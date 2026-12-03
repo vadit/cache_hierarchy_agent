@@ -1,0 +1,69 @@
+IDEA: The parent SRRIP ignores the fact that the LLC is inclusive: evicting a block that is still hot in the L2/L1 forces a back-invalidation that silently kills an L1/L2 hit stream, which is exactly what the huge back-invalidation-PKI numbers on cactusADM/wrf/omnetpp/mcf show. I keep classic SRRIP aging but (1) add a SHiP-lite PC-signature predictor that chooses the insertion RRPV (0/2/3) based on learned reuse behaviour, trained at eviction using the per-block `reused` bit, and (2) when several blocks are tied at the maximum RRPV, use a few bounded `upper_resident` queries to prefer evicting a block that has already left the L2/L1 over one still resident there, reducing costly back-invalidations.
+
+L2_POLICY: lru
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Signature per block", "entries": 32768, "bits_per_entry": 4, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT table", "entries": 16, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "hierarchy_view.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+  const long NUM_SET;
+  const long NUM_WAY;
+  static constexpr int MAX_RRPV = 3;
+  static constexpr int SIG_BITS = 4;
+  static constexpr int SIG_TABLE_SIZE = 1 << SIG_BITS; // 16
+  static constexpr int SHCT_MAX = 7;
+  static constexpr int MAX_TIE_QUERIES = 4;
+
+  std::vector<uint8_t> rrpv;     // NUM_SET*NUM_WAY, 2 bits used
+  std::vector<uint8_t> sig;      // NUM_SET*NUM_WAY, 4 bits used
+  std::array<uint8_t, SIG_TABLE_SIZE> shct; // 3 bits used each
+
+  champsim::hierarchy_view view;
+
+  [[nodiscard]] long idx(long set, long way) const { return set * NUM_WAY + way; }
+  [[nodiscard]] static uint8_t compute_sig(champsim::address ip);
+
+public:
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                   champsim::address ip, champsim::address full_addr, access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                champsim::address victim_addr, access_type type, uint8_t hit);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                              champsim::address victim_addr, access_type type);
+  void replacement_final_stats();
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv(static_

@@ -1,0 +1,53 @@
+IDEA: Use SHIP-lite SRRIP at the LLC: a 2-bit RRPV per block plus a small PC-indexed signature-history table (SHCT) predicts whether a filling block will be reused, so predicted-dead blocks are inserted at RRPV=max (evicted almost immediately) while predicted-live blocks enter at RRPV=0. SHCT is trained from the per-block `reused` bit at eviction time. Crucially, among the tied max-RRPV eviction candidates we query `view.upper_resident` (capped at 4 queries) to avoid evicting a block that the L2/L1 still actively holds, preventing costly inclusion back-invalidations on streaming/working-set-heavy traces (mcf, omnetpp, lbm) where LLC-only visibility would otherwise mis-classify hot upper-level blocks as dead.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 2, "writes_per_access": 1},
+  {"name": "PC signature per block", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT reuse counters", "entries": 32, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "hierarchy_view.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+  long NUM_SET;
+  long NUM_WAY;
+
+  // per-block state
+  std::vector<uint8_t> rrpv;  // 2-bit RRPV, stored in uint8_t for simplicity
+  std::vector<uint8_t> sig;   // 5-bit PC signature per block
+
+  // PC-indexed signature history counter table (3-bit saturating counters)
+  static constexpr int SHCT_SIZE = 32;
+  std::array<uint8_t, SHCT_SIZE> shct{};
+
+  champsim::hierarchy_view view;
+
+  static constexpr uint8_t RRPV_MAX = 3;
+  static constexpr int MAX_UPPER_QUERIES = 4;
+
+  [[nodiscard]] inline std::size_t idx(long set, long way) const { return static_cast<std::size_t>(set * NUM_WAY + way); }
+
+  static uint8_t make_signature(champsim::address ip);
+
+public:
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type

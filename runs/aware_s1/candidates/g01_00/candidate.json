@@ -1,0 +1,18 @@
+{
+ "id": "g01_00",
+ "generation": 1,
+ "status": "static_failed",
+ "operator": "mutate",
+ "parents": [
+  "seed_ship"
+ ],
+ "repairs": 1,
+ "response_text": "",
+ "idea": "",
+ "l2_policy": "",
+ "storage_bits": -1,
+ "storage_table": [],
+ "header": "",
+ "source": "",
+ "failure": "missing the STORAGE table (a ```json block listing every added hardware structure); missing the header file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.h); missing the source file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.cc); missing the IDEA: line"
+}

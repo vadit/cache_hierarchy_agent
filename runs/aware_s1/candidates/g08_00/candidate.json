@@ -1,0 +1,43 @@
+{
+ "id": "g08_00",
+ "generation": 8,
+ "status": "static_failed",
+ "operator": "mutate",
+ "parents": [
+  "seed_ship"
+ ],
+ "repairs": 1,
+ "response_text": "IDEA: The parent's SRRIP+SHIP victim selection picks the *first* way with maxRRPV without distinguishing whether that block actually earned demand hits in the LLC. Since `reused` is a free per-block bit already tracked by ChampSim, we use it at eviction time: among tied candidates at maxRRPV, prefer evicting one that has *never* been reused in the LLC over one that has, falling back to the first maxRRPV way only if all tied candidates were reused. This protects blocks with proven LLC-level demand reuse from being evicted purely due to tie-breaking order, reducing unnecessary inclusion-driven back-invalidations on traces like mcf/lbm/wrf where ties at maxRRPV are common. The SHIP sampler now stores truncated address/ip tags instead of full addresses to fit the storage budget.\n\nL2_POLICY: lru\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Sampler entries (tag+ip_tag+valid+used+lru)\", \"entries\": 2560, \"bits_per_entry\": 26, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT counters\", \"entries\": 16381, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 0.5}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/fwcounter.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // Truncated tag widths for the SHIP sampler, chosen to fit the storage budget.\n  static constexpr unsigned SAMPLE_TAG_BITS = 10;\n  static constexpr unsigned SAMPLE_IP_BITS = 8;\n  static constexpr unsigned SAMPLE_LRU_BITS = 6;\n  static constexpr uint32_t SAMPLE_TAG_MASK = (1u << SAMPLE_TAG_BITS) - 1;\n  static constexpr uint32_t SAMPLE_IP_MASK = (1u << SAMPLE_IP_BITS) - 1;\n  static constexpr uint32_t SAMPLE_LRU_MASK = (1u << SAMPLE_LRU_BITS) - 1;\n\n  // sampler structure (narrow, truncated tags only)\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    uint16_t addr_tag",
+ "idea": "The parent's SRRIP+SHIP victim selection picks the *first* way with maxRRPV without distinguishing whether that block actually earned demand hits in the LLC. Since `reused` is a free per-block bit already tracked by ChampSim, we use it at eviction time: among tied candidates at maxRRPV, prefer evicting one that has *never* been reused in the LLC over one that has, falling back to the first maxRRPV way only if all tied candidates were reused. This protects blocks with proven LLC-level demand reuse from being evicted purely due to tie-breaking order, reducing unnecessary inclusion-driven back-invalidations on traces like mcf/lbm/wrf where ties at maxRRPV are common. The SHIP sampler now stores truncated address/ip tags instead of full addresses to fit the storage budget.",
+ "l2_policy": "lru",
+ "storage_bits": 214007,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 3,
+   "bits": 98304,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Sampler entries (tag+ip_tag+valid+used+lru)",
+   "entries": 2560,
+   "bits_per_entry": 26,
+   "bits": 66560,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT counters",
+   "entries": 16381,
+   "bits_per_entry": 3,
+   "bits": 49143,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.5
+  }
+ ],
+ "header": "",
+ "source": "",
+ "failure": "missing the header file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.h); missing the source file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.cc)"
+}

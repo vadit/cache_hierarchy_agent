@@ -1,0 +1,43 @@
+{
+ "id": "g02_00",
+ "generation": 2,
+ "status": "static_failed",
+ "operator": "mutate",
+ "parents": [
+  "seed_ship"
+ ],
+ "repairs": 1,
+ "response_text": "IDEA: Keep SHIP-lite SRRIP insertion/aging (small PC-hashed signature table predicting reuse, driving initial RRPV), but when several ways are tied at RRPV_MAX during victim selection, break the tie using the inclusion-aware hierarchy view instead of taking the first match: prefer evicting a line that is NOT resident in L2/L1, and among resident ones prefer a line that has NOT been re-referenced there, avoiding needless back-invalidation of hot upper-level lines. Queries are capped per eviction (QUERY_BUDGET) to bound hierarchy-view traffic.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Signature per block\", \"entries\": 32768, \"bits_per_entry\": 5, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT counters\", \"entries\": 32, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 1}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <cstddef>\n#include <cstdint>\n#include <vector>\n\n#include \"access_type.h\"\n#include \"address.h\"\n#include \"cache.h\"\n#include \"hierarchy_view.h\"\n#include \"modules.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  static constexpr int MAX_RRPV = 3;\n  static constexpr int SHCT_SIZE = 32;\n  static constexpr int SHCT_MAX = 7;\n  static constexpr int SHCT_THRESHOLD = 4;\n  static constexpr int SIG_BITS = 5;\n  static constexpr int QUERY_BUDGET = 4;\n\n  long NUM_SET;\n  long NUM_WAY;\n\n  std::vector<uint8_t> rrpv_values;  // NUM_SET*NUM_WAY entries, 2 bits used\n  std::vector<uint8_t> signature;    // NUM_SET*NUM_WAY entries,",
+ "idea": "Keep SHIP-lite SRRIP insertion/aging (small PC-hashed signature table predicting reuse, driving initial RRPV), but when several ways are tied at RRPV_MAX during victim selection, break the tie using the inclusion-aware hierarchy view instead of taking the first match: prefer evicting a line that is NOT resident in L2/L1, and among resident ones prefer a line that has NOT been re-referenced there, avoiding needless back-invalidation of hot upper-level lines. Queries are capped per eviction (QUERY_BUDGET) to bound hierarchy-view traffic.",
+ "l2_policy": "lru",
+ "storage_bits": 229472,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Signature per block",
+   "entries": 32768,
+   "bits_per_entry": 5,
+   "bits": 163840,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT counters",
+   "entries": 32,
+   "bits_per_entry": 3,
+   "bits": 96,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  }
+ ],
+ "header": "",
+ "source": "",
+ "failure": "missing the header file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.h); missing the source file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.cc)"
+}

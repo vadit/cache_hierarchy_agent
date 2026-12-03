@@ -1,0 +1,18 @@
+{
+ "id": "g01_05",
+ "generation": 1,
+ "status": "static_failed",
+ "operator": "mutate",
+ "parents": [
+  "seed_lru"
+ ],
+ "repairs": 1,
+ "response_text": "IDEA: Use SHIP-lite RRIP for LLC: 2-bit RRPV plus a small PC-signature table (SHCT) predicts whether a filling block will be reused, driving near (RRPV=0) vs distant (RRPV=2) insertion, with SHCT trained on hits and on evictions of never-reused blocks. On ties at the maximum RRPV, break ties toward evicting blocks that are still resident in L2/L1 (queried via the hierarchy view, bounded to a few probes), since evicting",
+ "idea": "Use SHIP-lite RRIP for LLC: 2-bit RRPV plus a small PC-signature table (SHCT) predicts whether a filling block will be reused, driving near (RRPV=0) vs distant (RRPV=2) insertion, with SHCT trained on hits and on evictions of never-reused blocks. On ties at the maximum RRPV, break ties toward evicting blocks that are still resident in L2/L1 (queried via the hierarchy view, bounded to a few probes), since evicting",
+ "l2_policy": "",
+ "storage_bits": -1,
+ "storage_table": [],
+ "header": "",
+ "source": "",
+ "failure": "missing the STORAGE table (a ```json block listing every added hardware structure); missing the header file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.h); missing the source file (a ```cpp block starting with // FILE: CANDIDATE_POLICY.cc)"
+}

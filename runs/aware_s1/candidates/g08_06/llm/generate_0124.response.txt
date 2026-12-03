@@ -1,0 +1,69 @@
+IDEA: Replace the parent's address-oblivious SRRIP insertion with SHiP-lite: a small PC-signature table learns whether loads/RFOs/writebacks from a given instruction tend to be reused in the LLC (using the already-tracked per-block `reused` bit as ground truth at eviction time, so no extra "was-hit" storage is needed), and the predicted outcome sets the insertion RRPV (near for predicted-reused signatures, far otherwise) instead of always inserting at a fixed distance-1 value. This targets exactly the traces where parent SRRIP does worst (omnetpp, lbm, mcf, cactusADM) by keeping truly reused streams resident longer while still aging out one-shot streaming/pointer-chasing accesses quickly, without adding cross-level queries.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "PC signature per block", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 0.3, "writes_per_access": 0.3},
+  {"name": "SHCT table", "entries": 32, "bits_per_entry": 2, "reads_per_access": 0.3, "writes_per_access": 0.3}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+  static constexpr uint8_t maxRRPV = 3;
+  static constexpr std::size_t SIG_BITS = 5;
+  static constexpr std::size_t SIG_TABLE_SIZE = 1u << SIG_BITS; // 32 entries
+  static constexpr uint8_t SHCT_MAX = 3;
+  static constexpr uint8_t SHCT_THRESHOLD = 2; // predict reuse if >= this
+
+  const long NUM_SET;
+  const long NUM_WAY;
+
+  std::vector<uint8_t> rrpv;             // per-block RRPV, 2 bits logically
+  std::vector<uint8_t> sig;              // per-block stored PC signature, 5 bits logically
+  std::array<uint8_t, SIG_TABLE_SIZE> shct; // signature history counter table, 2 bits each
+
+  static uint8_t hash_ip(champsim::address ip);
+
+public:
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                   champsim::address ip, champsim::address full_addr, access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                champsim::address victim_addr, access_type type, uint8_t hit);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                              champsim::address victim_addr, access_type type);
+  void replacement_final_stats();
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <cstdint>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      sig(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0)
+{
+  

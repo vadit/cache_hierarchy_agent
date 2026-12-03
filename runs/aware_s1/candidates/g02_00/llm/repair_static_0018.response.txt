@@ -1,0 +1,43 @@
+IDEA: Keep SHIP-lite SRRIP insertion/aging (small PC-hashed signature table predicting reuse, driving initial RRPV), but when several ways are tied at RRPV_MAX during victim selection, break the tie using the inclusion-aware hierarchy view instead of taking the first match: prefer evicting a line that is NOT resident in L2/L1, and among resident ones prefer a line that has NOT been re-referenced there, avoiding needless back-invalidation of hot upper-level lines. Queries are capped per eviction (QUERY_BUDGET) to bound hierarchy-view traffic.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Signature per block", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT counters", "entries": 32, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "access_type.h"
+#include "address.h"
+#include "cache.h"
+#include "hierarchy_view.h"
+#include "modules.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+public:
+  static constexpr int MAX_RRPV = 3;
+  static constexpr int SHCT_SIZE = 32;
+  static constexpr int SHCT_MAX = 7;
+  static constexpr int SHCT_THRESHOLD = 4;
+  static constexpr int SIG_BITS = 5;
+  static constexpr int QUERY_BUDGET = 4;
+
+  long NUM_SET;
+  long NUM_WAY;
+
+  std::vector<uint8_t> rrpv_values;  // NUM_SET*NUM_WAY entries, 2 bits used
+  std::vector<uint8_t> signature;    // NUM_SET*NUM_WAY entries,
