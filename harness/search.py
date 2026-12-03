@@ -26,6 +26,10 @@ from . import evaluate as ev
 from . import prompts
 from .llm import BudgetExhausted, ChatClient, usage_from_log
 
+class EnvironmentProblem(RuntimeError):
+    """Every candidate of a generation failed for the same outside reason; stop instead of burning LLM calls."""
+
+
 TERMINAL = {'evaluated', 'static_failed', 'build_failed', 'sim_failed', 'llm_failed'}
 
 
@@ -49,8 +53,9 @@ class Run:
         l = cfg['llm']
         self.llm = llm or ChatClient(l['model'], log_path=log_path, temperature=l['temperature'], max_output_tokens=l['max_output_tokens'],
                                      timeout_s=l['timeout_seconds'], budget_calls=l['budget_calls'], budget_tokens=l['budget_tokens'],
-                                     prior_usage=usage_from_log(log_path))
+                                     prior_usage=usage_from_log(log_path), reasoning_effort=l.get('reasoning_effort', ''))
         self.analyzer_model = l.get('analyzer_model') or None
+        self.llm_failures = 0
         self.records = {}
         self._load()
         self._ensure_seeds()
@@ -165,7 +170,10 @@ class Run:
         self.save(rec)
 
         messages = prompts.generation_prompt(self.task, parents, self.history(exclude=rec['parents']), operator)
-        text = self.llm.chat(messages, purpose='generate', log_dir=self._llm_dir(rec)).text
+        resp = self.llm.chat(messages, purpose='generate', log_dir=self._llm_dir(rec))
+        if self._unusable(rec, resp):
+            return
+        text = resp.text
         problems = self._apply_response(rec, text)
 
         for _ in range(self.cfg['search']['static_repairs']):
@@ -173,8 +181,11 @@ class Run:
                 break
             rec['repairs'] += 1
             self.save(rec)
-            text = self.llm.chat(prompts.repair_prompt(self.task, text, '\n'.join(problems), 'static'), purpose='repair_static',
-                                 log_dir=self._llm_dir(rec)).text
+            resp = self.llm.chat(prompts.repair_prompt(self.task, text, '\n'.join(problems), 'static'), purpose='repair_static',
+                                 log_dir=self._llm_dir(rec))
+            if self._unusable(rec, resp):
+                return
+            text = resp.text
             problems = self._apply_response(rec, text)
 
         if problems:
@@ -183,11 +194,25 @@ class Run:
             rec.update({'status': 'generated', 'failure': ''})
         self.save(rec)
 
+    def _unusable(self, rec, resp):
+        """An empty or cut-off answer is not worth repairing (a repair would hit the same limit): fail the candidate."""
+        if getattr(resp, 'truncated', False) or not resp.text.strip():
+            why = (f'the response was cut off at max_output_tokens = {self.cfg["llm"]["max_output_tokens"]} (reasoning tokens count '
+                   'toward it); raise [llm] max_output_tokens or lower reasoning_effort') if getattr(resp, 'truncated', False) else 'the response was empty'
+            rec.update({'status': 'llm_failed', 'failure': why, 'response_text': resp.text})
+            self.save(rec)
+            self.llm_failures += 1
+            return True
+        return False
+
     def repair_build(self, rec):
         rec['repairs'] = rec.get('repairs', 0) + 1
         rec['build_repairs'] = rec.get('build_repairs', 0) + 1
-        text = self.llm.chat(prompts.repair_prompt(self.task, rec['response_text'], rec['build_errors'], 'build'), purpose='repair_build',
-                             log_dir=self._llm_dir(rec)).text
+        resp = self.llm.chat(prompts.repair_prompt(self.task, rec['response_text'], rec['build_errors'], 'build'), purpose='repair_build',
+                             log_dir=self._llm_dir(rec))
+        if self._unusable(rec, resp):
+            return
+        text = resp.text
         problems = self._apply_response(rec, text)
         if problems:
             rec.update({'status': 'static_failed', 'failure': 'after build repair: ' + '; '.join(problems)[:900]})
@@ -298,12 +323,25 @@ class Run:
         to_sim = [r for r in recs if r['status'] == 'built']
         if to_sim:
             self.simulate(to_sim)
+            if all(r['status'] == 'sim_failed' for r in to_sim):
+                # Every simulation failing points at the environment (modules, paths, traces), not at the policies.
+                # Keep the generated code and rebuild it on resume instead of spending LLM calls on more candidates.
+                for r in to_sim:
+                    r.update({'status': 'generated', 'env_failure': r.get('failure', '')})
+                    self.save(r)
+                raise EnvironmentProblem(f'all {len(to_sim)} candidates failed in simulation; first failure: {to_sim[0]["env_failure"][:600]}')
 
         for rec in recs:
             if rec['status'] == 'evaluated' and 'insight' not in rec:
                 self.analyse(rec)
 
         self.report_generation(g, recs)
+        if recs and all(r['status'] == 'llm_failed' for r in recs):
+            failure = recs[0].get('failure', '')
+            for r in recs:  # generate them again once the cause is fixed
+                r.update({'status': 'new', 'llm_failure': r.get('failure', '')})
+                self.save(r)
+            raise EnvironmentProblem(f'every candidate of generation {g} failed in the LLM step: {failure}')
         return True
 
     def report_generation(self, g, recs):
@@ -319,11 +357,16 @@ class Run:
               f'{self.llm.usage.total_tokens} tokens', flush=True)
 
     def run(self):
+        print(f'Compiler: g++ {ev.compiler_version()} (candidates link libstdc++ statically)', flush=True)
         try:
             for g in range(1, self.cfg['search']['generations'] + 1):
                 self.run_generation(g)
         except BudgetExhausted as e:
             print(f'\nStopping: {e}\nEverything so far is saved; rerun the same command to resume.', flush=True)
             return 3
+        except EnvironmentProblem as e:
+            print(f'\nStopping: {e}\nFix the cause and rerun the same command to resume. Candidates that failed in '
+                  'simulation keep their code and are rebuilt without new LLM calls.', flush=True)
+            return 4
         print(f'\nSearch complete. Best: {self.evaluated()[0]["id"]} ({self.evaluated()[0]["score"]["fitness"]:.4f})', flush=True)
         return 0

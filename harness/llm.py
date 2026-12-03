@@ -17,6 +17,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 
 DEFAULT_ENDPOINT = 'https://chat-api.tamu.ai'
@@ -52,6 +53,12 @@ class LLMResponse:
     completion_tokens: int = 0
     latency_s: float = 0.0
     raw: dict = field(default_factory=dict)
+    finish_reason: str = ''
+
+    @property
+    def truncated(self):
+        """The model stopped at max_tokens (reasoning tokens count toward it), so the answer is incomplete."""
+        return self.finish_reason in ('length', 'max_tokens')
 
 
 def _estimate_tokens(text):
@@ -71,8 +78,9 @@ class ChatClient:
     """
 
     def __init__(self, model, log_path=None, temperature=0.7, max_output_tokens=8192, timeout_s=600, retries=4,
-                 budget_calls=0, budget_tokens=0, prior_usage=None, api_key=None, endpoint=None):
+                 budget_calls=0, budget_tokens=0, prior_usage=None, api_key=None, endpoint=None, reasoning_effort=''):
         self.model = model
+        self.reasoning_effort = reasoning_effort
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
         self.timeout_s = timeout_s
@@ -121,13 +129,19 @@ class ChatClient:
         """Send one chat request. `purpose` and `log_dir` are only used for logging."""
         self._check_budget()
         model = model or self.model
+        # The endpoint caches responses by prompt and ignores temperature for the cache: identical prompts (same parents,
+        # same history within a generation) came back as identical, instant answers. A unique tag defeats the cache.
+        sent = [dict(m) for m in messages]
+        sent[-1]['content'] = sent[-1]['content'] + f'\n\n[request {uuid.uuid4().hex[:16]}]'
         body = {
             'model': model,
             'stream': False,
-            'messages': messages,
+            'messages': sent,
             'temperature': self.temperature if temperature is None else temperature,
             'max_tokens': self.max_output_tokens,
         }
+        if self.reasoning_effort:
+            body['reasoning_effort'] = self.reasoning_effort
 
         last_error = None
         for attempt in range(self.retries + 1):
@@ -157,6 +171,7 @@ class ChatClient:
         latency = time.time() - start
         try:
             text = raw['choices'][0]['message']['content'] or ''
+            finish_reason = str(raw['choices'][0].get('finish_reason') or '')
         except (KeyError, IndexError, TypeError) as e:
             raise LLMError(f'unexpected response shape: {json.dumps(raw)[:500]}') from e
 
@@ -165,7 +180,7 @@ class ChatClient:
         prompt_tokens = int(usage.get('prompt_tokens') or _estimate_tokens(prompt_text))
         completion_tokens = int(usage.get('completion_tokens') or _estimate_tokens(text))
         response = LLMResponse(text=text, model=raw.get('model', model), prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                               latency_s=latency, raw=raw)
+                               latency_s=latency, raw=raw, finish_reason=finish_reason)
 
         self.usage.calls += 1
         self.usage.prompt_tokens += prompt_tokens
@@ -195,6 +210,8 @@ class ChatClient:
                 'prompt_tokens': response.prompt_tokens,
                 'completion_tokens': response.completion_tokens,
                 'usage_reported_by_api': usage_reported,
+                'finish_reason': response.finish_reason,
+                'response_chars': len(response.text),
                 'latency_s': round(response.latency_s, 2),
             }
             with open(self.log_path, 'a') as f:

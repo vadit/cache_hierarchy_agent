@@ -164,3 +164,16 @@ python3 -m tests.run_fake <config.toml>         # a full search with a scripted 
   code: a filled block keeps the evicted block's RRPV, which is always the maximum, so SRRIP inserts at the distant
   position rather than at maxRRPV - 1. The SRRIP baselines therefore measure "RRIP with distant insertion". LRU, SHiP,
   Mockingjay, DRRIP and the other QBS variants define `replacement_cache_fill` and are unaffected.
+- **The API caches responses by prompt.** Identical prompts (common within a generation: same parents, same history)
+  came back as identical answers in under a second, whatever the temperature. The client adds a random request tag
+  to every prompt so each call is answered fresh.
+- **Reasoning tokens count toward `max_output_tokens`.** With reasoning models (Claude Sonnet 5 on this endpoint) a limit of
+  8192 cut off most answers before or inside the code. The default is now 32000; `reasoning_effort` can lower the
+  thinking spend. A cut-off or empty answer fails the candidate (`llm_failed`) rather than triggering a repair that would
+  hit the same limit, and `llm_log.jsonl` records `finish_reason` for each call.
+- **Compiler/runtime mismatch.** Candidates are compiled with whatever GCC the driver's shell has loaded (for example
+  through `Python/3.13.1-GCCcore-14.2.0`), while the simulation jobs load GCCcore/13.3.0. They are now linked with
+  `-static-libstdc++ -static-libgcc`, so they run whatever modules are loaded on the compute node.
+- **Systematic failures stop the run.** If every candidate of a generation fails in simulation, or every one fails in the
+  LLM step, the run stops (exit code 4) instead of spending calls on more generations. Simulation failures keep their
+  code: after fixing the cause, rerunning rebuilds and simulates them without new generation calls.

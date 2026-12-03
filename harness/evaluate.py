@@ -111,6 +111,27 @@ def error_excerpt(log_text, max_lines=60):
     return '\n'.join(out[:max_lines])
 
 
+def static_runtime_env():
+    """Environment for linking candidates against a static C++ runtime.
+
+    Candidates are compiled with whatever compiler is loaded on the node running the driver, but the simulation jobs
+    load their own modules (run_array.slurm: GCCcore/13.3.0). A binary linked against a newer libstdc++.so then fails
+    on the compute node with "CXXABI_1.3.15 not found". Linking libstdc++ and libgcc statically makes the binary
+    independent of the modules loaded at run time. (ChampSim's Makefile appends to LDFLAGS, so this adds to it.)
+    """
+    env = dict(os.environ)
+    env['LDFLAGS'] = (env.get('LDFLAGS', '') + ' -static-libstdc++ -static-libgcc').strip()
+    return env
+
+
+def compiler_version():
+    try:
+        out = subprocess.run(['g++', '-dumpfullversion'], capture_output=True, text=True, timeout=30)
+        return out.stdout.strip() or '?'
+    except (OSError, subprocess.SubprocessError):
+        return '?'
+
+
 def build_batch(champsim_dir, items, jobs=8):
     """
     Build each item ({'config': path, 'class_name': name, 'dest': path, 'log': path}) in turn.
@@ -134,7 +155,8 @@ def build_batch(champsim_dir, items, jobs=8):
                             os.remove(os.path.join(champsim_dir, '.csconfig', stale))
                         except FileNotFoundError:
                             pass
-                    rc = subprocess.run(['make', '-j', str(jobs)], cwd=champsim_dir, stdout=log, stderr=subprocess.STDOUT).returncode
+                    rc = subprocess.run(['make', '-j', str(jobs)], cwd=champsim_dir, stdout=log, stderr=subprocess.STDOUT,
+                                        env=static_runtime_env()).returncode
             with open(item['log']) as log:
                 text = log.read()
             if rc == 0 and os.path.exists(built):

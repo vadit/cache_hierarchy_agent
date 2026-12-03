@@ -22,7 +22,8 @@ DEFAULTS = {
         'model': 'protected.gemini-2.5-flash-lite',
         'analyzer_model': '',        # empty: same model
         'temperature': 0.8,
-        'max_output_tokens': 8192,
+        'max_output_tokens': 32000,  # reasoning tokens count toward this; too low and the code gets cut off
+        'reasoning_effort': '',      # '', 'low', 'medium' or 'high'; sent only when set
         'timeout_seconds': 600,
         'budget_calls': 0,           # 0: unlimited (whole run, across resumes)
         'budget_tokens': 0,
