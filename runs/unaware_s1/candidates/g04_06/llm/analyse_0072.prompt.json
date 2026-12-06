@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g04_06, fitness 0.9132. Idea: Replace the parent's approximate, sampler-based SHiP training (which only observes ~1/32 of sets and infers reuse via fragile address matching) with exact, full-table training that uses the LLC's own ground-truth `reused` bit on every eviction: when a block is evicted, increment its PC-signature's SHCT counter if it was reused while resident, decrement otherwise. This removes sampling noise and the address-matching machinery entirely, and the freed storage lets us keep a richer per-block PC signature. The same `reused` bit is also used as a tie-break during victim selection among RRPV==max candidates (prefer evicting the non-reused one), so blocks that keep hitting in L1/L2-visible-as-LLC-reuse are protected an extra round instead of being evicted purely by RRPV order.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 0.952 | 1.19 | 1.10 |\n| 654.roms_s-1613B | 1.083 | 1.064 | 2.29 | 2.94 |\n| 436.cactusADM-1804B | 1.071 | 0.883 | 5.42 | 11.25 |\n| 481.wrf-1281B | 0.992 | 0.906 | 8.55 | 12.27 |\n| 471.omnetpp-188B | 1.005 | 0.824 | 21.85 | 31.27 |\n| 433.milc-337B | 1.029 | 1.008 | 18.38 | 25.52 |\n| 470.lbm-1274B | 0.995 | 0.777 | 38.92 | 56.49 |\n| 605.mcf_s-1644B | 0.997 | 0.924 | 80.30 | 130.09 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

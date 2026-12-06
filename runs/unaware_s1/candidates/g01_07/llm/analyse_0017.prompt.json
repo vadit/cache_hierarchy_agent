@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g01_07, fitness 0.9252. Idea: Take the RRIP aging/insertion skeleton from both parents (2-bit RRPV, SRRIP-style promote-on-eviction aging), but replace Parent A's expensive, indirection-heavy SHiP sampler (which needs a separate sampler table and LRU stack) with a lightweight, direct SHiP-lite: each block stores a small (5-bit) PC signature at fill time, and training happens directly in `find_victim` using the hardware-maintained `reused` bit of the actual victim block (no extra per-block \"used\" bit or sampler set needed). This removes the sampler's storage/complexity entirely while keeping SHiP's core benefit\u2014learning which PCs produce reused vs. dead lines\u2014so insertion depth (near, mid, or far) is chosen per-fill from a tiny 32-entry SHCT, and writebacks are still inserted distant as in Parent A to avoid LLC pollution from dirty data that the core doesn't demand-read.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 0.960 | 1.14 | 1.05 |\n| 654.roms_s-1613B | 1.083 | 1.056 | 2.39 | 3.13 |\n| 436.cactusADM-1804B | 1.071 | 0.932 | 4.78 | 9.91 |\n| 481.wrf-1281B | 0.992 | 0.916 | 8.48 | 12.15 |\n| 471.omnetpp-188B | 1.005 | 0.821 | 22.07 | 31.41 |\n| 433.milc-337B | 1.029 | 1.021 | 18.12 | 24.92 |\n| 470.lbm-1274B | 0.995 | 0.777 | 38.93 | 56.48 |\n| 605.mcf_s-1644B | 0.997 | 0.952 | 78.31 | 126.27 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

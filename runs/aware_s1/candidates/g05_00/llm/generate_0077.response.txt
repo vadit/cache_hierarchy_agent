@@ -1,0 +1,273 @@
+IDEA: Gate the parent's cross-level "spare the upstream-hot candidate" check with a per-block SHIP-liveness bit set at fill time (derived from the existing SHCT prediction for loads/RFOs, defaulted live for writebacks). Only candidates whose fill-time PC signature predicted future reuse are even queried/eligible for the reprieve; signatures already predicted dead (the streaming/one-shot PCs typical of cactusADM/milc/lbm) are evicted immediately without wasting a reprieve or an upper-level query, while genuinely live PCs (wrf/mcf/omnetpp/roms) keep full protection. This should both reduce harmful over-protection on the traces that want no-protect and cut query traffic, without touching the existing PSEL set-dueling that already adapts across workloads.
+
+L2_POLICY: lru
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "PSEL counter", "entries": 1, "bits_per_entry": 10, "reads_per_access": 1, "writes_per_access": 0.05},
+  {"name": "SHCT counters", "entries": 16384, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "Sampler entries (tag+sig+valid+used)", "entries": 1024, "bits_per_entry": 23, "reads_per_access": 0.05, "writes_per_access": 0.05},
+  {"name": "Sampler round-robin pointer", "entries": 64, "bits_per_entry": 4, "reads_per_access": 0.05, "writes_per_access": 0.05},
+  {"name": "SHIP-liveness bit per block", "entries": 32768, "bits_per_entry": 1, "reads_per_access": 0.5, "writes_per_access": 0.5}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_SHIP_PROTECT_DUEL_GATED_H
+#define REPLACEMENT_SHIP_PROTECT_DUEL_GATED_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/bits.h"
+#include "msl/fwcounter.h"
+#include "hierarchy_view.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
+  bool is_protect_leader(long set) const;
+  bool is_noprotect_leader(long set) const;
+
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SHCT_SIZE = 16384;
+  static constexpr unsigned SHCT_PRIME = 16381;
+  static constexpr unsigned SHCT_MAX = 7;
+
+  // Fixed number of sampled sets for the SHIP training table.
+  static constexpr long SAMPLE_SETS = 64;
+
+  // Set-dueling parameters: a small number of leader sets always run the
+  // "protect" behaviour, a small number always run "no-protect"; the rest
+  // of the sets (followers) pick whichever side the PSEL counter favors.
+  static constexpr long LEADER_INTERVAL = 64;
+  static constexpr long PROTECT_OFFSET = 0;
+  static constexpr long NOPROTECT_OFFSET = 32;
+  static constexpr int PSEL_MAX = 1023;
+  static constexpr int PSEL_MID = 512;
+
+  // Compact shadow-tag sampler entry used to train the SHCT. Stores only
+  // a tag, the SHCT signature that filled it, and a reuse bit.
+  struct SAMPLER_class {
+    bool valid = false;
+    bool used = false;
+    uint64_t tag = 0;
+    uint16_t sig = 0;
+  };
+
+  long NUM_SET, NUM_WAY;
+  long sample_rate; // one set out of every `sample_rate` sets is sampled
+
+  // sampler
+  std::vector<SAMPLER_class> sampler;
+  std::vector<uint8_t> sampler_ptr; // per-sampled-set round-robin pointer
+  std::vector<int> rrpv_values;
+
+  // per-block SHIP-predicted liveness bit, set at fill time; gates whether
+  // the (expensive, cross-level) protection check is even attempted for a
+  // given candidate at eviction time.
+  std::vector<bool> ship_live;
+
+  champsim::data::bits sampler_tag_bits;
+
+  // cross-level view (read-only, used to protect still-active upper-level blocks)
+  champsim::hierarchy_view view;
+
+  // set-dueling selector between "protect" and "no-protect" eviction logic
+  int PSEL;
+
+  // prediction table structure
+  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+#include "champsim.h"
+
+// initialize replacement state
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      sample_rate(std::max<long>(1, NUM_SET / SAMPLE_SETS)),
+      sampler(static_cast<std::size_t>(SAMPLE_SETS) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),
+      sampler_ptr(static_cast<std::size_t>(SAMPLE_SETS) * NUM_CPUS, 0),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      ship_live(static_cast<std::size_t>(NUM_SET * NUM_WAY), true),
+      sampler_tag_bits(cache->OFFSET_BITS), view(cache), PSEL(PSEL_MID)
+{
+  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });
+}
+
+int& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+bool CANDIDATE_POLICY::is_protect_leader(long set) const { return (set % LEADER_INTERVAL) == PROTECT_OFFSET; }
+bool CANDIDATE_POLICY::is_noprotect_leader(long set) const { return (set % LEADER_INTERVAL) == NOPROTECT_OFFSET; }
+
+// find replacement victim
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                       champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  auto end = std::next(begin, NUM_WAY);
+
+  auto victim_it = std::max_element(begin, end);
+  long victim_way = std::distance(begin, victim_it);
+
+  bool protect_leader = is_protect_leader(set);
+  bool noprotect_leader = is_noprotect_leader(set);
+  bool use_protect = protect_leader || (!noprotect_leader && PSEL < PSEL_MID);
+  bool measure = protect_leader || noprotect_leader;
+  bool back_invalidation = false;
+
+  if (use_protect) {
+    bool live = ship_live.at(static_cast<std::size_t>(set * NUM_WAY + victim_way));
+
+    bool resident = false;
+    bool rereferenced = false;
+    if (live) {
+      champsim::address cand_addr = current_set[victim_way].address;
+      resident = view.upper_resident(cand_addr);
+      rereferenced = resident && view.upper_rereferenced(cand_addr);
+    }
+
+    if (live && resident && rereferenced) {
+      // spare it: treat like a hit, pick the next-best candidate instead
+      *victim_it = 0;
+      victim_it = std::max_element(begin, end);
+      victim_way = std::distance(begin, victim_it);
+
+      if (measure) {
+        champsim::address cand_addr2 = current_set[victim_way].address;
+        back_invalidation = view.upper_resident(cand_addr2);
+      }
+    } else {
+      // not sparing: reuse the residency bit we already have if we queried it
+      if (measure) {
+        back_invalidation = live ? resident : view.upper_resident(current_set[victim_way].address);
+      }
+    }
+  } else if (measure) {
+    back_invalidation = view.upper_resident(current_set[victim_way].address);
+  }
+
+  // Train the duel selector only from leader-set outcomes.
+  if (protect_leader && back_invalidation) {
+    PSEL = std::min(PSEL + 1, PSEL_MAX);
+  }
+  if (noprotect_leader && back_invalidation) {
+    PSEL = std::max(PSEL - 1, 0);
+  }
+
+  if (auto rrpv_update = maxRRPV - *victim_it; rrpv_update != 0)
+    for (auto it = begin; it != end; ++it)
+      *it += rrpv_update;
+
+  assert(begin <= victim_it);
+  assert(victim_it < end);
+  return victim_way;
+}
+
+// called on every cache hit and cache fill
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                    champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  using namespace champsim::data::data_literals;
+  (void)victim_addr;
+  (void)type;
+
+  // update sampler: only sample one set out of every `sample_rate` sets
+  if ((set % sample_rate) == 0) {
+    auto s_idx = set / sample_rate;
+    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + SAMPLE_SETS * NUM_WAY * triggering_cpu);
+    auto s_set_end = std::next(s_set_begin, NUM_WAY);
+
+    uint64_t tag = full_addr.slice_upper(sampler_tag_bits).to<uint64_t>();
+
+    auto match = std::find_if(s_set_begin, s_set_end, [tag](const SAMPLER_class& x) { return x.valid && x.tag == tag; });
+
+    if (match != s_set_end) {
+      // hit: this signature produced reuse -> reduce its "dead" score
+      SHCT[triggering_cpu][match->sig] -= 1;
+      match->used = true;
+    } else {
+      auto ptr_idx = static_cast<std::size_t>(s_idx + SAMPLE_SETS * triggering_cpu);
+      auto& ptr = sampler_ptr[ptr_idx];
+      auto victim_it = std::next(s_set_begin, ptr);
+      ptr = static_cast<uint8_t>((ptr + 1) % NUM_WAY);
+
+      if (victim_it->valid && !victim_it->used) {
+        SHCT[triggering_cpu][victim_it->sig] += 1;
+      }
+
+      victim_it->valid = true;
+      victim_it->tag = tag;
+      victim_it->sig = static_cast<uint16_t>(ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME);
+      victim_it->used = false;
+    }
+  }
+
+  if (hit)
+    get_rrpv(set, way) = 0;
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                  access_type type)
+{
+  (void)full_addr;
+  (void)victim_addr;
+
+  auto idx = static_cast<std::size_t>(set * NUM_WAY + way);
+
+  // handle writeback access: no PC-based signature available, default to
+  // "live" so the protection path behaves as it always has for writebacks.
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    ship_live.at(idx) = true;
+    return;
+  }
+
+  using namespace champsim::data::data_literals;
+  // SHIP prediction
+  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+
+  bool predicted_dead = SHCT[triggering_cpu][SHCT_idx].is_max();
+
+  get_rrpv(set, way) = maxRRPV - 1;
+  if (predicted_dead)
+    get_rrpv(set, way) = maxRRPV;
+
+  // Remember whether this fill's PC signature predicts future reuse; this
+  // gates the (expensive) cross-level protection check at eviction time so
+  // we never spend an upper-level query or a reprieve on a block whose own
+  // fill-time signature already said it was likely dead-on-arrival.
+  ship_live.at(idx) = !predicted_dead;
+}
+```

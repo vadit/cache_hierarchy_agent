@@ -1,0 +1,3 @@
+The set-dueling change hurt overall (1.0088 vs 1.0283). It regressed sharply on roms_s (1.076→1.015), cactusADM (1.107→1.034), and milc (1.029→0.994), while gaining negligibly on wrf/mcf_s. Likely cause: PSEL/leader-set dueling is too coarse/slow to adapt per-set, and follower sets often inherit the wrong policy choice (plain max-RRPV) for traces where the reused tie-break was actually beneficial, effectively diluting Parent A's win instead of selectively disabling it only where harmful.
+
+Suggestion: replace global PSEL dueling with a per-set or per-PC SHCT-correlated bit that tracks whether the tie-break reduced misses locally, allowing finer-grained, trace-adaptive enabling instead of binary leader/follower partitioning.

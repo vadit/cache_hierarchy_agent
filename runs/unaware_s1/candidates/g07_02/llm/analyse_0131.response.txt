@@ -1,0 +1,3 @@
+The change hurt overall (fitness 1.0418→1.0119). It helped slightly on gromacs, wrf, omnetpp, mcf (small gains), but hurt substantially on roms_s, cactusADM, and milc, where speedup dropped toward/below 1.0. Likely cause: shrinking the SHiP sampler to only 64 sets and a 64-entry SHCT starved signature coverage for workloads with large, diverse working sets (cactusADM, roms, milc), degrading reuse prediction accuracy and weakening the PSEL training signal that picks the loose protection cap, so long-lived blocks get evicted too early.
+
+Suggestion: increase SHCT entries (e.g., 256) and/or widen sampled-set count modestly while keeping tags narrow, to restore reuse-prediction fidelity for high-MPKI, long-reuse traces without exceeding budget.

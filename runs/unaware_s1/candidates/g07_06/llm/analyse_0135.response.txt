@@ -1,0 +1,3 @@
+The change had no measurable effect: every trace shows identical speedups to the parent (fitness unchanged at 1.0198). The promotion-on-hit mechanism likely never triggers in practice, probably because blocks inserted under the tight cap are evicted before they get a chance to register a hit, or the promotion logic doesn't actually alter eviction priority/grace counting as intended. No traces were helped or hurt — it's a functional no-op.
+
+Suggestion: instrument/verify that tight-cap blocks actually survive to receive hits before eviction (e.g., log promotion-event counts per trace); if promotions rarely fire, shorten the window between fill and first-hit check or loosen the tight cap slightly so promotion has a chance to engage.

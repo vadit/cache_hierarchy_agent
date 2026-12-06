@@ -1,0 +1,3 @@
+The change hurt overall (0.9698 vs 1.0236). It regressed almost every trace, especially omnetpp (1.005→0.854), lbm, wrf, and cactusADM, with only mcf_s slightly improved. Likely cause: strictly protecting all "reused" blocks overrides RRIP's recency/age ordering, letting stale-but-once-reused lines linger too long and forcing eviction of never-reused-but-still-valuable (e.g., just-filled, soon-to-be-reused) blocks, increasing back-invalidations and LLC MPKI — a sign of effectively reduced associativity for RRIP's natural victim selection.
+
+Suggestion: instead of a hard reused/not-reused partition, use the reused bit only as a tiebreaker among blocks already at max RRPV, preserving RRIP's aging order rather than overriding it.

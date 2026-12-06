@@ -1,0 +1,298 @@
+IDEA: Keep the common SRRIP+SHiP-lite core and Parent B's bounded two-query inclusion-aware "second look" at eviction, but gate it with Parent A's per-set reprieve-efficacy counter — however widen that counter from 2 to 3 bits and raise its gating threshold near saturation (6/7) with symmetric ±1 updates. This gives genuine hysteresis: a handful of occasional successful rescues (as seen on bursty wrf/omnetpp) pulls the counter back down before it can reach the much higher threshold, so the gate stays mostly open there, while pure-streaming sets (lbm/roms_s) still accumulate six-plus consecutive wasted rescues quickly and get gated off, preserving Parent A's mcf_s/roms_s gains without its wrf/omnetpp regressions.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Reprieve count per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 0.3},
+  {"name": "Per-set distrust counter", "entries": 2048, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.1},
+  {"name": "SHCT table", "entries": 16384, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "SHiP sampler entries", "entries": 512, "bits_per_entry": 84, "reads_per_access": 0.5, "writes_per_access": 0.1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <array>
+#include <vector>
+#include <cstdint>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/bits.h"
+#include "msl/stat_methods.h"
+#include "hierarchy_view.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
+  uint8_t& get_reprieve_count(long set, long way);
+
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SHCT_SIZE = 16384;
+  static constexpr unsigned SHCT_PRIME = 16381;
+  static constexpr unsigned SHCT_MAX = 7;
+  static constexpr int MAX_PROTECT_CHECKS = 2;   // bounded number of "second looks" per eviction (Parent B)
+  static constexpr uint8_t MAX_REPRIEVES = 2;    // cap on reprieves per epoch per block (Parent A)
+  static constexpr long MAX_WAYS_SUPPORTED = 32;
+  static constexpr uint8_t DISTRUST_MAX = 7;      // widened 3-bit saturating counter (was 2-bit)
+  static constexpr uint8_t DISTRUST_THRESH = 6;   // near-saturation threshold -> strong hysteresis
+
+  // sampler structure
+  class SAMPLER_class
+  {
+  public:
+    bool valid = false;
+    bool used = false;
+    champsim::address address{};
+    champsim::address ip{};
+    uint64_t last_used = 0;
+  };
+
+  long NUM_SET, NUM_WAY;
+  long SAMPLER_WAYS; // reduced associativity for the SHiP sampler, to bound its storage
+  uint64_t access_count = 0;
+
+  champsim::hierarchy_view view;
+
+  // sampler
+  std::vector<SAMPLER_class> sampler;
+  std::vector<int> rrpv_values;
+  std::vector<uint8_t> reprieve_count; // per-block reprieve budget tracker
+  std::vector<uint8_t> distrust;       // per-set reprieve efficacy tracker (3-bit)
+  champsim::msl::categorizer<long> set_categorizer;
+  champsim::data::bits sampler_tag_bits;
+
+  // prediction table structure
+  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+  void replacement_final_stats();
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+
+#include "champsim.h"
+
+// initialize replacement state
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), SAMPLER_WAYS(std::max<long>(1, NUM_WAY / 2)), view(cache),
+      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(SAMPLER_WAYS)),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      reprieve_count(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),
+      distrust(static_cast<std::size_t>(NUM_SET), 0),
+      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),
+      sampler_tag_bits(cache->OFFSET_BITS)
+{
+  assert(NUM_WAY <= MAX_WAYS_SUPPORTED);
+  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });
+}
+
+int& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+uint8_t& CANDIDATE_POLICY::get_reprieve_count(long set, long way) { return reprieve_count.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+// find replacement victim
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                       champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  auto set_begin = set * NUM_WAY;
+
+  // Standard SRRIP aging: bring the maximum RRPV up to maxRRPV
+  int max_rrpv = -1;
+  for (long w = 0; w < NUM_WAY; ++w)
+    max_rrpv = std::max(max_rrpv, rrpv_values[static_cast<std::size_t>(set_begin + w)]);
+  if (max_rrpv < maxRRPV) {
+    int inc = maxRRPV - max_rrpv;
+    for (long w = 0; w < NUM_WAY; ++w)
+      rrpv_values[static_cast<std::size_t>(set_begin + w)] += inc;
+  }
+
+  // Adaptive gating with wide hysteresis: only disable the cross-level
+  // "second look" once this set has accumulated many net wasted rescues
+  // (distrust near saturation at 6 of 7), not just a couple. Any genuine
+  // rescue success immediately pulls distrust back down, so bursty/mixed
+  // reuse sets (wrf, omnetpp) are very unlikely to ever reach the
+  // threshold, while pure-streaming sets (lbm, roms_s) -- whose rescues
+  // are almost always wasted -- still saturate quickly and get gated.
+  bool gate_reprieve = (distrust[static_cast<std::size_t>(set)] >= DISTRUST_THRESH);
+  int max_attempts = gate_reprieve ? 0 : MAX_PROTECT_CHECKS;
+
+  std::array<bool, MAX_WAYS_SUPPORTED> excluded{};
+
+  long victim_way = -1;
+  for (int attempt = 0; attempt <= max_attempts; ++attempt) {
+    // find the highest-RRPV way among the non-excluded candidates
+    int best = -1;
+    long best_way = -1;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (excluded[static_cast<std::size_t>(w)])
+        continue;
+      int r = rrpv_values[static_cast<std::size_t>(set_begin + w)];
+      if (r > best) {
+        best = r;
+        best_way = w;
+      }
+    }
+    victim_way = best_way;
+
+    if (attempt == max_attempts)
+      break; // final attempt: force eviction, no further query
+
+    // If this block has already exhausted its reprieve budget for this
+    // epoch (since fill or since its last genuine LLC hit), do not query
+    // again: evict it now.
+    if (get_reprieve_count(set, victim_way) >= MAX_REPRIEVES) {
+      break;
+    }
+
+    // Inclusion-aware second look (Parent B): is the upper-level hierarchy
+    // still actively using this block even though it shows no LLC-level
+    // reuse?
+    champsim::address cand_addr = current_set[victim_way].address;
+    bool resident = view.upper_resident(cand_addr);
+    bool rereferenced = resident && view.upper_rereferenced(cand_addr);
+
+    if (resident && rereferenced) {
+      // Give it another reprieve instead of evicting.
+      rrpv_values[static_cast<std::size_t>(set_begin + victim_way)] = maxRRPV - 1;
+      get_reprieve_count(set, victim_way) += 1;
+      excluded[static_cast<std::size_t>(victim_way)] = true;
+      continue;
+    }
+
+    break; // not protected, evict this one
+  }
+
+  assert(victim_way >= 0 && victim_way < NUM_WAY);
+
+  // Track reprieve efficacy for this set (Parent A, widened counter): if
+  // the block we are about to evict had been reprieved at some point in
+  // its lifetime but never went on to earn a genuine LLC hit, that was a
+  // wasted rescue -- raise this set's distrust towards gating future
+  // reprieves off. Because the counter is wide (3 bits) and the threshold
+  // is near saturation, isolated wasted rescues on bursty sets do not
+  // disable the mechanism; only a long, largely-unbroken run of waste
+  // does.
+  if (get_reprieve_count(set, victim_way) > 0 && distrust[static_cast<std::size_t>(set)] < DISTRUST_MAX) {
+    distrust[static_cast<std::size_t>(set)] += 1;
+  }
+
+  return victim_way;
+}
+
+// called on every cache hit and cache fill
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                    champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)victim_addr;
+  (void)type;
+  using namespace champsim::data::data_literals;
+
+  // update sampler (reduced associativity: SAMPLER_WAYS entries per sampled set)
+  if (set_categorizer.get_sample_category(set) == 0) {
+    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);
+    auto s_set_begin =
+        std::next(std::begin(sampler), s_idx * SAMPLER_WAYS + champsim::msl::get_num_samples(NUM_SET) * SAMPLER_WAYS * triggering_cpu);
+    auto s_set_end = std::next(s_set_begin, SAMPLER_WAYS);
+
+    // check hit
+    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {
+      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);
+    });
+    if (match != s_set_end) {
+      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+      SHCT[triggering_cpu][SHCT_idx] -= 1;
+
+      match->used = true;
+    } else {
+      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });
+
+      if (!match->used) {
+        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+        SHCT[triggering_cpu][SHCT_idx] += 1;
+      }
+
+      match->valid = true;
+      match->address = full_addr;
+      match->ip = ip;
+      match->used = false;
+    }
+
+    // update LRU state
+    match->last_used = access_count++;
+  }
+
+  if (hit) {
+    // If this block had outstanding reprieves and is now scoring a genuine
+    // LLC demand hit, that reprieve paid off: reward this set by reducing
+    // its distrust counter so the reprieve mechanism stays (or becomes)
+    // active here. Because the counter is wide, a single success does
+    // not fully reopen a long-saturated gate, but it meaningfully delays
+    // and limits accidental lock-in on mixed-reuse sets.
+    if (get_reprieve_count(set, way) > 0 && distrust[static_cast<std::size_t>(set)] > 0) {
+      distrust[static_cast<std::size_t>(set)] -= 1;
+    }
+
+    get_rrpv(set, way) = 0;
+    // A genuine LLC demand hit proves this block is truly useful: reset its
+    // reprieve budget so it can earn further protection in the future if it
+    // later becomes a borderline candidate again.
+    get_reprieve_count(set, way) = 0;
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                  access_type type)
+{
+  (void)full_addr;
+  (void)victim_addr;
+
+  // new residency period for this way: reset the reprieve budget
+  get_reprieve_count(set, way) = 0;
+
+  // handle writeback access
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    return;
+  }
+
+  using namespace champsim::data::data_literals;
+  // SHIP prediction
+  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+
+  get_rrpv(set, way) = maxRRPV - 1;
+  if (SHCT[triggering_cpu][SHCT_idx].is_max())
+    get_rrpv(set, way) = maxRRPV;
+}
+
+void CANDIDATE_POLICY::replacement_final_stats() {}
+```

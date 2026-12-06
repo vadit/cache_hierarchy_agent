@@ -1,0 +1,127 @@
+{
+ "id": "g05_07",
+ "generation": 5,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "g03_04"
+ ],
+ "repairs": 0,
+ "response_text": "IDEA: The parent's noisy SHiP-derived \"predicted-dead\" bit for tie-breaking regressed on roms_s/cactusADM because the SHCT counter is too coarse/approximate to trust as a hard eviction-priority signal. Replace it with a bounded protection counter: reused blocks are still protected ahead of non-reused ones at RRPV_MAX ties, but each time all RRPV_MAX candidates in a set are \"reused-protected\", every one of them gets its 2-bit stale_count bumped; once a block's stale_count saturates it loses its protection and becomes evictable, preventing indefinite camping of stale-but-once-reused blocks (the failure mode that hurt omnetpp-like traces) without relying on noisy SHiP dead-prediction for eviction order.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"stale_count per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 2, \"writes_per_access\": 1},\n  {\"name\": \"SHCT saturating counters\", \"entries\": 4096, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHIP sampler entries (valid+used+tag+sig+lru)\", \"entries\": 1024, \"bits_per_entry\": 34, \"reads_per_access\": 1, \"writes_per_access\": 1}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"access_type.h\"\n#include \"cache.h\"\n#include \"modules.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  static constexpr int MAX_RRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 4096; // 2^12\n  static constexpr unsigned SHCT_MAX = 7;        // 3-bit saturating counter\n  static constexpr int SAMPLE_SET_STRIDE = 32;   // sample 1 in 32 sets for SHIP training\n  static constexpr uint8_t STALE_CAP = 3;        // 2-bit stale counter cap\n\n  struct CANDIDATE_POLICY_SamplerEntry {\n    bool valid = false;\n    bool used = false;\n    uint16_t partial_tag = 0; // partial block-address tag (16 bits)\n    uint16_t signature = 0;   // PC-derived signature (matches SHCT index width)\n    uint8_t lru = 0;          // recency rank within the sampler set (0 = MRU)\n  };\n\n  long NUM_SET;\n  long NUM_WAY;\n  unsigned OFFSET_BITS_ = 6;\n\n  std::vector<uint8_t> rrpv;        // logically 2 bits/entry\n  std::vector<uint8_t> stale_count; // logically 2 bits/entry, bounded reused-protection counter\n\n  long num_sampler_sets = 0;\n  std::vector<CANDIDATE_POLICY_SamplerEntry> sampler;\n\n  std::vector<uint8_t> SHCT; // saturating counters, 0..SHCT_MAX\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                    champsim::address full_addr, access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                 champsim::address victim_addr, access_type type, uint8_t hit);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                               champsim::address victim_addr, access_type type);\n  void replacement_final_stats();\n\nprivate:\n  unsigned get_signature(champsim::address ip) const;\n  uint16_t compute_partial_tag(champsim::address full_addr) const;\n  bool is_sampler_set(long set) const;\n  long sampler_set_index(long set) const;\n  void sampler_touch(long s_base, long way_idx);\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY)\n{\n  OFFSET_BITS_ = static_cast<unsigned>(cache->OFFSET_BITS);\n\n  rrpv.assign(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(MAX_RRPV));\n  stale_count.assign(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0);\n\n  num_sampler_sets = (NUM_SET + SAMPLE_SET_STRIDE - 1) / SAMPLE_SET_STRIDE;\n  sampler.assign(static_cast<std::size_t>(num_sampler_sets * NUM_WAY), CANDIDATE_POLICY_SamplerEntry{});\n\n  for (long s = 0; s < num_sampler_sets; ++s) {\n    for (long w = 0; w < NUM_WAY; ++w) {\n      auto& e = sampler[static_cast<std::size_t>(s * NUM_WAY + w)];\n      e.valid = false;\n      e.used = false;\n      e.lru = static_cast<uint8_t>(w);\n    }\n  }\n\n  SHCT.assign(SHCT_SIZE, 0);\n}\n\nunsigned CANDIDATE_POLICY::get_signature(champsim::address ip) const\n{\n  uint64_t raw = ip.to<uint64_t>();\n  return static_cast<unsigned>((raw >> 2) & (SHCT_SIZE - 1));\n}\n\nuint16_t CANDIDATE_POLICY::compute_partial_tag(champsim::address full_addr) const\n{\n  uint64_t raw = full_addr.to<uint64_t>();\n  return static_cast<uint16_t>((raw >> OFFSET_BITS_) & 0xFFFFu);\n}\n\nbool CANDIDATE_POLICY::is_sampler_set(long set) const { return (set % SAMPLE_SET_STRIDE) == 0; }\n\nlong CANDIDATE_POLICY::sampler_set_index(long set) const { return set / SAMPLE_SET_STRIDE; }\n\nvoid CANDIDATE_POLICY::sampler_touch(long s_base, long way_idx)\n{\n  uint8_t r = sampler[static_cast<std::size_t>(s_base + way_idx)].lru;\n  for (long w = 0; w < NUM_WAY; ++w) {\n    if (w == way_idx)\n      continue;\n    auto& e = sampler[static_cast<std::size_t>(s_base + w)];\n    if (e.lru < r)\n      e.lru++;\n  }\n  sampler[static_cast<std::size_t>(s_base + way_idx)].lru = 0;\n}\n\nlong CANDIDATE_POLICY::find_victim(uint32_t /*triggering_cpu*/, uint64_t /*instr_id*/, long set, const champsim::cache_block* current_set,\n                                    champsim::address /*ip*/, champsim::address /*full_addr*/, access_type /*type*/)\n{\n  long base = set * NUM_WAY;\n\n  int max_val = 0;\n  for (long w = 0; w < NUM_WAY; ++w)\n    max_val = std::max(max_val, static_cast<int>(rrpv[static_cast<std::size_t>(base + w)]));\n\n  if (max_val < MAX_RRPV) {\n    int diff = MAX_RRPV - max_val;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int nv = static_cast<int>(rrpv[static_cast<std::size_t>(base + w)]) + diff;\n      rrpv[static_cast<std::size_t>(base + w)] = static_cast<uint8_t>(std::min(nv, MAX_RRPV));\n    }\n  }\n\n  // Pass 1: prefer a non-protected (non-reused, or stale-expired) victim among RRPV==MAX\n  long best_way = -1;\n  for (long w = 0; w < NUM_WAY; ++w) {\n    std::size_t idx = static_cast<std::size_t>(base + w);\n    if (rrpv[idx] != MAX_RRPV)\n      continue;\n\n    bool protected_block = current_set[w].reused && (stale_count[idx] < STALE_CAP);\n    if (!protected_block) {\n      best_way = w;\n      break;\n    }\n  }\n\n  if (best_way == -1) {\n    // All RRPV==MAX candidates are currently reused-protected: bump their stale counters\n    // (bounded protection) so they eventually lose protection and become evictable.\n    for (long w = 0; w < NUM_WAY; ++w) {\n      std::size_t idx = static_cast<std::size_t>(base + w);\n      if (rrpv[idx] != MAX_RRPV)\n        continue;\n      if (stale_count[idx] < STALE_CAP)\n        stale_count[idx]++;\n    }\n\n    // Re-scan: pick one whose protection has now expired.\n    for (long w = 0; w < NUM_WAY; ++w) {\n      std::size_t idx = static_cast<std::size_t>(base + w);\n      if (rrpv[idx] == MAX_RRPV && stale_count[idx] >= STALE_CAP) {\n        best_way = w;\n        break;\n      }\n    }\n\n    // Fallback: just take the first RRPV==MAX way (must return a valid way).\n    if (best_way == -1) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        if (rrpv[static_cast<std::size_t>(base + w)] == MAX_RRPV) {\n          best_way = w;\n          break;\n        }\n      }\n    }\n  }\n\n  assert(best_way >= 0 && best_way < NUM_WAY);\n  return best_way;\n}\n\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t /*triggering_cpu*/, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                 champsim::address /*victim_addr*/, access_type type, uint8_t hit)\n{\n  // SHIP sampler training: skip writebacks (ip == 0, not meaningful PC signatures)\n  if (type != access_type::WRITE && is_sampler_set(set)) {\n    long s_idx = sampler_set_index(set);\n    long s_base = s_idx * NUM_WAY;\n    uint16_t tag = compute_partial_tag(full_addr);\n\n    long match = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      auto& e = sampler[static_cast<std::size_t>(s_base + w)];\n      if (e.valid && e.partial_tag == tag) {\n        match = w;\n        break;\n      }\n    }\n\n    if (match != -1) {\n      auto& e = sampler[static_cast<std::size_t>(s_base + match)];\n      unsigned sig = e.signature;\n      if (SHCT[sig] > 0)\n        SHCT[sig]--;\n      e.used = true;\n      sampler_touch(s_base, match);\n    } else {\n      // allocate: find LRU victim within sampler set\n      long victim_w = 0;\n      uint8_t worst = 0;\n      for (long w = 0; w < NUM_WAY; ++w) {\n        uint8_t r = sampler[static_cast<std::size_t>(s_base + w)].lru;\n        if (r >= worst) {\n          worst = r;\n          victim_w = w;\n        }\n      }\n\n      auto& v = sampler[static_cast<std::size_t>(s_base + victim_w)];\n      if (v.valid && !v.used) {\n        if (SHCT[v.signature] < SHCT_MAX)\n          SHCT[v.signature]++;\n      }\n\n      unsigned sig = get_signature(ip);\n      v.valid = true;\n      v.used = false;\n      v.partial_tag = tag;\n      v.signature = static_cast<uint16_t>(sig);\n      sampler_touch(s_base, victim_w);\n    }\n  }\n\n  if (hit) {\n    std::size_t idx = static_cast<std::size_t>(set * NUM_WAY + way);\n    rrpv[idx] = 0;\n    // Fresh demand hit renews this block's protection window.\n    stale_count[idx] = 0;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t /*triggering_cpu*/, long set, long way, champsim::address /*full_addr*/, champsim::address ip,\n                                               champsim::address /*victim_addr*/, access_type type)\n{\n  long idx = set * NUM_WAY + way;\n  stale_count[static_cast<std::size_t>(idx)] = 0;\n\n  if (type == access_type::WRITE) {\n    rrpv[static_cast<std::size_t>(idx)] = static_cast<uint8_t>(MAX_RRPV - 1);\n    return;\n  }\n\n  unsigned sig = get_signature(ip);\n  uint8_t counter = SHCT[sig];\n\n  if (counter >= SHCT_MAX) {\n    rrpv[static_cast<std::size_t>(idx)] = static_cast<uint8_t>(MAX_RRPV);\n  } else if (counter == 0) {\n    rrpv[static_cast<std::size_t>(idx)] = 0;\n  } else {\n    rrpv[static_cast<std::size_t>(idx)] = static_cast<uint8_t>(MAX_RRPV - 1);\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_final_stats() {}\n```",
+ "idea": "The parent's noisy SHiP-derived \"predicted-dead\" bit for tie-breaking regressed on roms_s/cactusADM because the SHCT counter is too coarse/approximate to trust as a hard eviction-priority signal. Replace it with a bounded protection counter: reused blocks are still protected ahead of non-reused ones at RRPV_MAX ties, but each time all RRPV_MAX candidates in a set are \"reused-protected\", every one of them gets its 2-bit stale_count bumped; once a block's stale_count saturates it loses its protection and becomes evictable, preventing indefinite camping of stale-but-once-reused blocks (the failure mode that hurt omnetpp-like traces) without relying on noisy SHiP dead-prediction for eviction order.",
+ "l2_policy": "lru",
+ "storage_bits": 178176,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "stale_count per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 2.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT saturating counters",
+   "entries": 4096,
+   "bits_per_entry": 3,
+   "bits": 12288,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHIP sampler entries (valid+used+tag+sig+lru)",
+   "entries": 1024,
+   "bits_per_entry": 34,
+   "bits": 34816,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  }
+ ],
+ "header": "#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"access_type.h\"\n#include \"cache.h\"\n#include \"modules.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  static constexpr int MAX_RRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 4096; // 2^12\n  static constexpr unsigned SHCT_MAX = 7;        // 3-bit saturating counter\n  static constexpr int SAMPLE_SET_STRIDE = 32;   // sample 1 in 32 sets for SHIP training\n  static constexpr uint8_t STALE_CAP = 3;        // 2-bit stale counter cap\n\n  struct CANDIDATE_POLICY_SamplerEntry {\n    bool valid = false;\n    bool used = false;\n    uint16_t partial_tag = 0; // partial block-address tag (16 bits)\n    uint16_t signature = 0;   // PC-derived signature (matches SHCT index width)\n    uint8_t lru = 0;          // recency rank within the sampler set (0 = MRU)\n  };\n\n  long NUM_SET;\n  long NUM_WAY;\n  unsigned OFFSET_BITS_ = 6;\n\n  std::vector<uint8_t> rrpv;        // logically 2 bits/entry\n  std::vector<uint8_t> stale_count; // logically 2 bits/entry, bounded reused-protection counter\n\n  long num_sampler_sets = 0;\n  std::vector<CANDIDATE_POLICY_SamplerEntry> sampler;\n\n  std::vector<uint8_t> SHCT; // saturating counters, 0..SHCT_MAX\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                    champsim::address full_addr, access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                 champsim::address victim_addr, access_type type, uint8_t hit);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                               champsim::address victim_addr, access_type type);\n  void replacement_final_stats();\n\nprivate:\n  unsigned get_signature(champsim::address ip) const;\n  uint16_t compute_partial_tag(champsim::address full_addr) const;\n  bool is_sampler_set(long set) const;\n  long sampler_set_index(long set) const;\n  void sampler_touch(long s_base, long way_idx);\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY)\n{\n  OFFSET_BITS_ = static_cast<unsigned>(cache->OFFSET_BITS);\n\n  rrpv.assign(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(MAX_RRPV));\n  stale_count.assign(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0);\n\n  num_sampler_sets = (NUM_SET + SAMPLE_SET_STRIDE - 1) / SAMPLE_SET_STRIDE;\n  sampler.assign(static_cast<std::size_t>(num_sampler_sets * NUM_WAY), CANDIDATE_POLICY_SamplerEntry{});\n\n  for (long s = 0; s < num_sampler_sets; ++s) {\n    for (long w = 0; w < NUM_WAY; ++w) {\n      auto& e = sampler[static_cast<std::size_t>(s * NUM_WAY + w)];\n      e.valid = false;\n      e.used = false;\n      e.lru = static_cast<uint8_t>(w);\n    }\n  }\n\n  SHCT.assign(SHCT_SIZE, 0);\n}\n\nunsigned CANDIDATE_POLICY::get_signature(champsim::address ip) const\n{\n  uint64_t raw = ip.to<uint64_t>();\n  return static_cast<unsigned>((raw >> 2) & (SHCT_SIZE - 1));\n}\n\nuint16_t CANDIDATE_POLICY::compute_partial_tag(champsim::address full_addr) const\n{\n  uint64_t raw = full_addr.to<uint64_t>();\n  return static_cast<uint16_t>((raw >> OFFSET_BITS_) & 0xFFFFu);\n}\n\nbool CANDIDATE_POLICY::is_sampler_set(long set) const { return (set % SAMPLE_SET_STRIDE) == 0; }\n\nlong CANDIDATE_POLICY::sampler_set_index(long set) const { return set / SAMPLE_SET_STRIDE; }\n\nvoid CANDIDATE_POLICY::sampler_touch(long s_base, long way_idx)\n{\n  uint8_t r = sampler[static_cast<std::size_t>(s_base + way_idx)].lru;\n  for (long w = 0; w < NUM_WAY; ++w) {\n    if (w == way_idx)\n      continue;\n    auto& e = sampler[static_cast<std::size_t>(s_base + w)];\n    if (e.lru < r)\n      e.lru++;\n  }\n  sampler[static_cast<std::size_t>(s_base + way_idx)].lru = 0;\n}\n\nlong CANDIDATE_POLICY::find_victim(uint32_t /*triggering_cpu*/, uint64_t /*instr_id*/, long set, const champsim::cache_block* current_set,\n                                    champsim::address /*ip*/, champsim::address /*full_addr*/, access_type /*type*/)\n{\n  long base = set * NUM_WAY;\n\n  int max_val = 0;\n  for (long w = 0; w < NUM_WAY; ++w)\n    max_val = std::max(max_val, static_cast<int>(rrpv[static_cast<std::size_t>(base + w)]));\n\n  if (max_val < MAX_RRPV) {\n    int diff = MAX_RRPV - max_val;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int nv = static_cast<int>(rrpv[static_cast<std::size_t>(base + w)]) + diff;\n      rrpv[static_cast<std::size_t>(base + w)] = static_cast<uint8_t>(std::min(nv, MAX_RRPV));\n    }\n  }\n\n  // Pass 1: prefer a non-protected (non-reused, or stale-expired) victim among RRPV==MAX\n  long best_way = -1;\n  for (long w = 0; w < NUM_WAY; ++w) {\n    std::size_t idx = static_cast<std::size_t>(base + w);\n    if (rrpv[idx] != MAX_RRPV)\n      continue;\n\n    bool protected_block = current_set[w].reused && (stale_count[idx] < STALE_CAP);\n    if (!protected_block) {\n      best_way = w;\n      break;\n    }\n  }\n\n  if (best_way == -1) {\n    // All RRPV==MAX candidates are currently reused-protected: bump their stale counters\n    // (bounded protection) so they eventually lose protection and become evictable.\n    for (long w = 0; w < NUM_WAY; ++w) {\n      std::size_t idx = static_cast<std::size_t>(base + w);\n      if (rrpv[idx] != MAX_RRPV)\n        continue;\n      if (stale_count[idx] < STALE_CAP)\n        stale_count[idx]++;\n    }\n\n    // Re-scan: pick one whose protection has now expired.\n    for (long w = 0; w < NUM_WAY; ++w) {\n      std::size_t idx = static_cast<std::size_t>(base + w);\n      if (rrpv[idx] == MAX_RRPV && stale_count[idx] >= STALE_CAP) {\n        best_way = w;\n        break;\n      }\n    }\n\n    // Fallback: just take the first RRPV==MAX way (must return a valid way).\n    if (best_way == -1) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        if (rrpv[static_cast<std::size_t>(base + w)] == MAX_RRPV) {\n          best_way = w;\n          break;\n        }\n      }\n    }\n  }\n\n  assert(best_way >= 0 && best_way < NUM_WAY);\n  return best_way;\n}\n\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t /*triggering_cpu*/, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                 champsim::address /*victim_addr*/, access_type type, uint8_t hit)\n{\n  // SHIP sampler training: skip writebacks (ip == 0, not meaningful PC signatures)\n  if (type != access_type::WRITE && is_sampler_set(set)) {\n    long s_idx = sampler_set_index(set);\n    long s_base = s_idx * NUM_WAY;\n    uint16_t tag = compute_partial_tag(full_addr);\n\n    long match = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      auto& e = sampler[static_cast<std::size_t>(s_base + w)];\n      if (e.valid && e.partial_tag == tag) {\n        match = w;\n        break;\n      }\n    }\n\n    if (match != -1) {\n      auto& e = sampler[static_cast<std::size_t>(s_base + match)];\n      unsigned sig = e.signature;\n      if (SHCT[sig] > 0)\n        SHCT[sig]--;\n      e.used = true;\n      sampler_touch(s_base, match);\n    } else {\n      // allocate: find LRU victim within sampler set\n      long victim_w = 0;\n      uint8_t worst = 0;\n      for (long w = 0; w < NUM_WAY; ++w) {\n        uint8_t r = sampler[static_cast<std::size_t>(s_base + w)].lru;\n        if (r >= worst) {\n          worst = r;\n          victim_w = w;\n        }\n      }\n\n      auto& v = sampler[static_cast<std::size_t>(s_base + victim_w)];\n      if (v.valid && !v.used) {\n        if (SHCT[v.signature] < SHCT_MAX)\n          SHCT[v.signature]++;\n      }\n\n      unsigned sig = get_signature(ip);\n      v.valid = true;\n      v.used = false;\n      v.partial_tag = tag;\n      v.signature = static_cast<uint16_t>(sig);\n      sampler_touch(s_base, victim_w);\n    }\n  }\n\n  if (hit) {\n    std::size_t idx = static_cast<std::size_t>(set * NUM_WAY + way);\n    rrpv[idx] = 0;\n    // Fresh demand hit renews this block's protection window.\n    stale_count[idx] = 0;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t /*triggering_cpu*/, long set, long way, champsim::address /*full_addr*/, champsim::address ip,\n                                               champsim::address /*victim_addr*/, access_type type)\n{\n  long idx = set * NUM_WAY + way;\n  stale_count[static_cast<std::size_t>(idx)] = 0;\n\n  if (type == access_type::WRITE) {\n    rrpv[static_cast<std::size_t>(idx)] = static_cast<uint8_t>(MAX_RRPV - 1);\n    return;\n  }\n\n  unsigned sig = get_signature(ip);\n  uint8_t counter = SHCT[sig];\n\n  if (counter >= SHCT_MAX) {\n    rrpv[static_cast<std::size_t>(idx)] = static_cast<uint8_t>(MAX_RRPV);\n  } else if (counter == 0) {\n    rrpv[static_cast<std::size_t>(idx)] = 0;\n  } else {\n    rrpv[static_cast<std::size_t>(idx)] = static_cast<uint8_t>(MAX_RRPV - 1);\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_final_stats() {}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g05_07/bin/cand_unaware_s1_g05_07",
+ "build_errors": "",
+ "score": {
+  "fitness": 1.0056823524227014,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "470.lbm-1274B",
+  "worst_speedup": 0.9921246256399345,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.0099990622847477,
+    "ipc": 2.064088182965233,
+    "llc_demand_mpki": 1.014199989858,
+    "l2_demand_mpki": 1.9745699802543002,
+    "llc_back_inval_pki": 0.0176299998237,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 0.9993303158667499,
+    "ipc": 0.9027826007684359,
+    "llc_demand_mpki": 2.79281,
+    "l2_demand_mpki": 2.82522,
+    "llc_back_inval_pki": 0.20424,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.0160502897277768,
+    "ipc": 0.9262456364105819,
+    "llc_demand_mpki": 4.836399903272002,
+    "l2_demand_mpki": 5.126099897478002,
+    "llc_back_inval_pki": 0.7406499851870003,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9943033770944565,
+    "ipc": 0.7659026277353255,
+    "llc_demand_mpki": 7.33822,
+    "l2_demand_mpki": 7.36785,
+    "llc_back_inval_pki": 0.57719,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 1.0124693477805236,
+    "ipc": 0.3233441754946632,
+    "llc_demand_mpki": 16.77348,
+    "l2_demand_mpki": 21.77155,
+    "llc_back_inval_pki": 1.6952,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 0.9922508354179881,
+    "ipc": 0.5484309569190225,
+    "llc_demand_mpki": 18.559369257625228,
+    "l2_demand_mpki": 18.569919257203228,
+    "llc_back_inval_pki": 1.0452599581896016,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9921246256399345,
+    "ipc": 0.6101479251752429,
+    "llc_demand_mpki": 28.528829429423414,
+    "l2_demand_mpki": 28.670669426586613,
+    "llc_back_inval_pki": 4.511089909778202,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.0295629270402846,
+    "ipc": 0.15978276141149383,
+    "llc_demand_mpki": 73.44656706213732,
+    "l2_demand_mpki": 84.25797662968094,
+    "llc_back_inval_pki": 14.166149433354022,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The change made no measurable difference: every trace shows identical speedups to the parent, including no fix for the roms_s/wrf regressions or improvement on omnetpp. This suggests the new tie-break logic (dead-prediction bits or stale_count) rarely fires\u2014ties at RRPV_MAX with these sub-conditions are likely too rare to influence eviction decisions, or the mechanism isn't properly wired into the eviction path. Suggestion: instrument and log how often each tie-break tier/stale_count saturation actually triggers per trace; if negligible, widen the RRPV_MAX tie window or lower saturation threshold so the mechanism actually engages before judging its effect on roms_s/omnetpp."
+}

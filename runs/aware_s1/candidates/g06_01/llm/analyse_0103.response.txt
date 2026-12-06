@@ -1,0 +1,3 @@
+The change helped overall (1.0419 vs 1.0355): big gains on mcf_s (1.157→1.217) and roms_s (1.052→1.066), modest gains on lbm and cactusADM, because the per-set distrust counter correctly disables reprieve for streaming sets while preserving it for genuine multi-pass reuse (mcf_s/roms_s). However, it hurt wrf (1.003→0.980) and omnetpp (0.991→0.967), likely because their reuse is intermittent/bursty so the 2-bit distrust counter saturates from temporary misses and disables reprieve prematurely, causing useful future rescues to be lost.
+
+Suggestion: make the distrust counter decay or use hysteresis (e.g., periodic reset or require consecutive wasted rescues) so sets with mixed/bursty reuse (wrf, omnetpp) aren't permanently locked out.

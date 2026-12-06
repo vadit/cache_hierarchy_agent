@@ -1,0 +1,3 @@
+The change helped overall (fitness 1.0398→1.0418). The set-dueling fix clearly worked on omnetpp (0.975→0.991), confirming the adaptive grace cap successfully suppresses stale protected blocks there. wrf also improved slightly (0.991→0.993). mcf and cactusADM saw negligible regressions (~0.001), likely PSEL misclassifying a few follower sets as tight-cap when they actually resemble mcf's long-lived reuse pattern. Other traces are flat, as expected since dueling shouldn't affect them much.
+
+Suggestion: use per-set (not just global PSEL) hashed history or confidence counters to reduce follower misclassification, or bias PSEL update toward mcf/cactusADM-like sets with higher weight to avoid their slight regression.

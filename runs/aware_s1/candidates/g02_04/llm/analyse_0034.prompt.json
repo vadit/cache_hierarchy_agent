@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g02_04, fitness 1.0288. Idea: The parent's SHIP+SRRIP eviction only looks at LLC-level RRPV, so it can select a victim that is still actively resident and re-referenced in the L2/L1 \u2014 triggering a costly inclusion back-invalidation on a block the CPU still needs. I add a bounded, query-cheap \"inclusion-aware second look\": at eviction, before committing to the SRRIP-max-RRPV candidate, query `view.upper_resident`/`view.upper_rereferenced` (short-circuited, so usually 0\u20132 queries) on that candidate; if it is hot in the upper levels, give it a reprieve (bump its RRPV to maxRRPV-1 instead of 0, so it still ages out if the upper-level interest fades) and move on to the next-highest RRPV candidate, repeating at most twice before forcing an eviction. This targets exactly the traces (wrf, milc, roms, cactusADM) where the parent's reported back-invalidation PKI is high, without touching the SHIP training/insertion logic that already works well, and without adding any persistent per-block storage.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 1.024 | 0.97 | 0.11 |\n| 654.roms_s-1613B | 1.083 | 1.069 | 2.40 | 2.12 |\n| 436.cactusADM-1804B | 1.071 | 1.095 | 4.34 | 2.69 |\n| 481.wrf-1281B | 0.992 | 1.002 | 7.30 | 3.39 |\n| 471.omnetpp-188B | 1.005 | 1.011 | 16.60 | 9.09 |\n| 433.milc-337B | 1.029 | 1.029 | 18.13 | 17.08 |\n| 470.lbm-1274B | 0.995 | 0.989 | 28.72 | 10.45 |\n| 605.mcf_s-1644B | 0.997 | 1.015 | 73.23 | 28.80 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

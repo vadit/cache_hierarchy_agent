@@ -1,0 +1,3 @@
+Mixed but net positive (avg fitness 1.0236→1.0288). Helped clearly on cactusADM, mcf, wrf, omnetpp — inclusion-aware reprieve avoided evicting upper-level-hot blocks, cutting costly back-invalidations. Hurt on roms and lbm, where back-invalidation PKI stayed high/moderate despite the reprieve logic — likely because the "hot" candidate gets bumped to maxRRPV-1 but upper-level reuse persists, so it's picked again soon, wasting eviction attempts and delaying real victim selection, hurting timeliness on streaming/bandwidth-sensitive traces like lbm.
+
+Suggestion: make the reprieve amount adaptive (e.g., scale by recent upper_rereferenced frequency) or cap total reprieves per set per interval to avoid repeated re-checks degrading lbm/roms.

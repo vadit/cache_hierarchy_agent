@@ -1,21 +1,26 @@
 #include "cand_aware_s1_g01_06.h"
 
+#include <algorithm>
+
 cand_aware_s1_g01_06::cand_aware_s1_g01_06(CACHE* cache)
-    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), view(cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), RRPV_MAX),
+      sig(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), 0),
+      shct(static_cast<std::size_t>(SIG_SIZE), 1), // start weak-reuse
+      view(cache)
 {
-  rrpv.assign(static_cast<std::size_t>(NUM_SET * NUM_WAY), RRPV_MAX);
-  sig.assign(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0);
-  shct.fill(SHCT_LIVE_THRESHOLD); // neutral-ish starting point, slightly biased live
 }
 
-uint8_t cand_aware_s1_g01_06::make_signature(champsim::address ip)
+uint8_t cand_aware_s1_g01_06::hash_pc(champsim::address ip)
 {
-  uint64_t raw = ip.to<uint64_t>();
-  return static_cast<uint8_t>((raw >> 2) & 0x1Full);
+  uint64_t v = ip.to<uint64_t>();
+  v ^= v >> 13;
+  v ^= v >> 23;
+  return static_cast<uint8_t>(v & SIG_MASK);
 }
 
-long cand_aware_s1_g01_06::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
-                                    champsim::address full_addr, access_type type)
+long cand_aware_s1_g01_06::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                                    champsim::address ip, champsim::address full_addr, access_type type)
 {
   (void)triggering_cpu;
   (void)instr_id;
@@ -23,54 +28,47 @@ long cand_aware_s1_g01_06::find_victim(uint32_t triggering_cpu, uint64_t instr_i
   (void)full_addr;
   (void)type;
 
-  // Standard SRRIP aging: keep incrementing all RRPVs in the set until
-  // at least one block reaches RRPV_MAX, then collect those candidates.
-  for (;;) {
-    std::vector<long> candidates;
-    candidates.reserve(static_cast<std::size_t>(NUM_WAY));
+  auto base = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY);
+  bool queried = false;
+
+  while (true) {
+    long found = -1;
     for (long w = 0; w < NUM_WAY; ++w) {
-      if (rrpv[idx(set, w)] == RRPV_MAX) {
-        candidates.push_back(w);
+      if (rrpv[base + static_cast<std::size_t>(w)] == RRPV_MAX) {
+        found = w;
+        break;
       }
     }
 
-    if (!candidates.empty()) {
-      long victim_way = candidates.front();
-
-      if (candidates.size() > 1) {
-        int queries = 0;
-        for (long w : candidates) {
-          if (queries >= MAX_UPPER_QUERIES) {
-            break;
-          }
-          ++queries;
-          if (!view.upper_resident(current_set[w].address)) {
-            victim_way = w;
-            break;
-          }
+    if (found >= 0) {
+      if (!queried && current_set[found].valid) {
+        queried = true;
+        bool resident = view.upper_resident(current_set[found].address);
+        if (resident) {
+          // Still live in L1/L2 even though the LLC saw no hit: give it one
+          // extra round instead of silently back-invalidating a hot line.
+          rrpv[base + static_cast<std::size_t>(found)] = RRPV_MAX - 1;
+          continue;
         }
       }
 
-      // Train SHCT based on whether the chosen victim was reused while resident.
-      uint8_t victim_sig = sig[idx(set, victim_way)];
-      if (current_set[victim_way].reused) {
-        if (shct[victim_sig] < SHCT_MAX) {
-          ++shct[victim_sig];
-        }
+      // Train the signature history counter table on the outcome of this
+      // block before it is evicted.
+      uint8_t s = sig[base + static_cast<std::size_t>(found)];
+      if (current_set[found].reused) {
+        if (shct[s] < SHCT_MAX)
+          shct[s]++;
       } else {
-        if (shct[victim_sig] > 0) {
-          --shct[victim_sig];
-        }
+        if (shct[s] > 0)
+          shct[s]--;
       }
-
-      return victim_way;
+      return found;
     }
 
-    // No block at RRPV_MAX yet: age the whole set.
+    // Age every line in the set and retry.
     for (long w = 0; w < NUM_WAY; ++w) {
-      if (rrpv[idx(set, w)] < RRPV_MAX) {
-        ++rrpv[idx(set, w)];
-      }
+      if (rrpv[base + static_cast<std::size_t>(w)] < RRPV_MAX)
+        rrpv[base + static_cast<std::size_t>(w)]++;
     }
   }
 }
@@ -84,21 +82,9 @@ void cand_aware_s1_g01_06::update_replacement_state(uint32_t triggering_cpu, lon
   (void)victim_addr;
   (void)type;
 
-  if (hit == 0) {
-    // Miss lookup before fill: nothing to update here, fills are handled in
-    // replacement_cache_fill.
-    return;
-  }
-
-  if (way >= NUM_WAY) {
-    return;
-  }
-
-  // Demand hit: promote to MRU-equivalent and reinforce the signature's live prediction.
-  rrpv[idx(set, way)] = 0;
-  uint8_t s = sig[idx(set, way)];
-  if (shct[s] < SHCT_MAX) {
-    ++shct[s];
+  if (hit) {
+    auto idx = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
+    rrpv[idx] = 0;
   }
 }
 
@@ -109,14 +95,21 @@ void cand_aware_s1_g01_06::replacement_cache_fill(uint32_t triggering_cpu, long 
   (void)full_addr;
   (void)victim_addr;
 
-  uint8_t new_sig = (type == access_type::WRITE) ? 0 : make_signature(ip);
-  sig[idx(set, way)] = new_sig;
+  auto idx = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
 
-  if (shct[new_sig] >= SHCT_LIVE_THRESHOLD) {
-    rrpv[idx(set, way)] = 0;
+  uint8_t s = (type == access_type::WRITE) ? static_cast<uint8_t>(0) : hash_pc(ip);
+  sig[idx] = s;
+
+  uint8_t conf = shct[s];
+  uint8_t insert_rrpv;
+  if (type == access_type::PREFETCH) {
+    insert_rrpv = RRPV_MAX; // conservative without confirmed reuse evidence
+  } else if (conf >= 5) {
+    insert_rrpv = 0;
+  } else if (conf >= 2) {
+    insert_rrpv = static_cast<uint8_t>(RRPV_MAX - 1);
   } else {
-    rrpv[idx(set, way)] = RRPV_MAX;
+    insert_rrpv = RRPV_MAX;
   }
+  rrpv[idx] = insert_rrpv;
 }
-
-void cand_aware_s1_g01_06::replacement_final_stats() {}

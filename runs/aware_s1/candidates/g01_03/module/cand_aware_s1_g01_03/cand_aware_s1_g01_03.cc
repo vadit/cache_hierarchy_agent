@@ -1,83 +1,82 @@
 #include "cand_aware_s1_g01_03.h"
 
-#include "access_type.h"
+#include <algorithm>
+#include <cassert>
 
 cand_aware_s1_g01_03::cand_aware_s1_g01_03(CACHE* cache)
     : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
-      rrpv(static_cast<std::size_t>(cache->NUM_SET) * static_cast<std::size_t>(cache->NUM_WAY), RRPV_MAX),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      sig_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),
       view(cache)
 {
+  // SHCT default-initialised (fwcounter starts at 0 => "unknown/dead" prediction)
 }
 
 long cand_aware_s1_g01_03::find_victim(uint32_t /*triggering_cpu*/, uint64_t /*instr_id*/, long set, const champsim::cache_block* current_set,
-                                    champsim::address /*ip*/, champsim::address /*full_addr*/, access_type /*type*/)
+                                   champsim::address /*ip*/, champsim::address /*full_addr*/, access_type /*type*/)
 {
-  // Standard SRRIP aging: keep bumping all RRPVs until someone reaches RRPV_MAX
-  bool found_max = false;
-  while (!found_max) {
-    for (long w = 0; w < NUM_WAY; ++w) {
-      if (rrpv[idx(set, w)] == RRPV_MAX) {
-        found_max = true;
-        break;
-      }
-    }
-    if (!found_max) {
-      for (long w = 0; w < NUM_WAY; ++w) {
-        if (rrpv[idx(set, w)] < RRPV_MAX)
-          ++rrpv[idx(set, w)];
-      }
-    }
+  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  auto end = std::next(begin, NUM_WAY);
+
+  auto victim = std::max_element(begin, end);
+  if (auto rrpv_update = maxRRPV - *victim; rrpv_update != 0)
+    for (auto it = begin; it != end; ++it)
+      *it = static_cast<uint8_t>(*it + rrpv_update);
+
+  assert(begin <= victim);
+  assert(victim < end);
+
+  long victim_way = std::distance(begin, victim);
+
+  // Bounded cross-level reprieve check: if the chosen victim is still resident
+  // and actively re-referenced above us, it is likely alive even though the
+  // LLC-local RRPV/SHiP state marks it dead. Give it one reprieve and pick the
+  // next-oldest candidate instead. At most 2 upper-level queries here.
+  const auto& cand = current_set[victim_way];
+  if (cand.valid && view.upper_resident(cand.address) && view.upper_rereferenced(cand.address)) {
+    *victim = static_cast<uint8_t>(maxRRPV - 1); // protect this block for now
+
+    auto victim2 = std::max_element(begin, end);
+    victim_way = std::distance(begin, victim2);
   }
 
-  // Among ways with RRPV_MAX, use hierarchy signals to break ties:
-  //   rank 2: block no longer resident anywhere upstream  -> truly dead, evict first
-  //   rank 1: resident upstream but not re-referenced yet -> likely cold, evict next
-  //   rank 0: resident and re-referenced upstream          -> still hot, keep if possible
-  long best_way = -1;
-  int best_rank = -1;
-
-  for (long w = 0; w < NUM_WAY; ++w) {
-    if (rrpv[idx(set, w)] != RRPV_MAX)
-      continue;
-
-    int rank = 0;
-    bool resident = view.upper_resident(current_set[w].address);
-    if (!resident) {
-      rank = 2;
-    } else if (!view.upper_rereferenced(current_set[w].address)) {
-      rank = 1;
-    }
-
-    if (rank > best_rank) {
-      best_rank = rank;
-      best_way = w;
-      if (rank == 2)
-        break; // can't do better than "truly dead"
-    }
-  }
-
-  return best_way;
-}
-
-void cand_aware_s1_g01_03::update_replacement_state(uint32_t /*triggering_cpu*/, long set, long way, champsim::address /*full_addr*/,
-                                                  champsim::address /*ip*/, champsim::address /*victim_addr*/, access_type /*type*/, uint8_t hit)
-{
-  if (way >= NUM_WAY)
-    return; // training-only miss signal, no state to index
-
-  if (hit) {
-    rrpv[idx(set, way)] = 0;
-  }
-}
-
-void cand_aware_s1_g01_03::replacement_cache_fill(uint32_t /*triggering_cpu*/, long set, long way, champsim::address /*full_addr*/,
-                                               champsim::address /*ip*/, champsim::address /*victim_addr*/, access_type type)
-{
-  if (type == access_type::PREFETCH) {
-    rrpv[idx(set, way)] = RRPV_INSERT_PREFETCH;
+  // Train the reuse predictor using the block that is actually about to be evicted.
+  auto final_idx = idx(set, victim_way);
+  uint8_t sig = sig_values[final_idx];
+  if (current_set[victim_way].reused) {
+    SHCT[sig] += 1;
   } else {
-    rrpv[idx(set, way)] = RRPV_INSERT_DEMAND;
+    SHCT[sig] -= 1;
   }
+
+  return victim_way;
 }
 
-void cand_aware_s1_g01_03::replacement_final_stats() {}
+void cand_aware_s1_g01_03::update_replacement_state(uint32_t /*triggering_cpu*/, long set, long way, champsim::address /*full_addr*/, champsim::address /*ip*/,
+                                                champsim::address /*victim_addr*/, access_type /*type*/, uint8_t hit)
+{
+  if (hit)
+    rrpv_values[idx(set, way)] = 0;
+}
+
+void cand_aware_s1_g01_03::replacement_cache_fill(uint32_t /*triggering_cpu*/, long set, long way, champsim::address /*full_addr*/, champsim::address ip,
+                                              champsim::address /*victim_addr*/, access_type type)
+{
+  auto id = idx(set, way);
+
+  // writebacks carry no useful PC; insert mid-way without touching the predictor.
+  if (type == access_type::WRITE) {
+    rrpv_values[id] = static_cast<uint8_t>(maxRRPV - 1);
+    return;
+  }
+
+  uint8_t sig = compute_sig(ip);
+  sig_values[id] = sig;
+
+  // Predict: a signature with a low (min) counter has shown no reuse history,
+  // so insert it near-dead; otherwise protect it a bit more.
+  if (SHCT[sig].is_min())
+    rrpv_values[id] = static_cast<uint8_t>(maxRRPV);
+  else
+    rrpv_values[id] = static_cast<uint8_t>(maxRRPV - 1);
+}

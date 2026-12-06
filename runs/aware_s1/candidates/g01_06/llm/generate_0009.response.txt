@@ -1,0 +1,179 @@
+IDEA: Keep SRRIP aging but add SHiP-style PC-signature reuse prediction (a small per-block signature + saturating counter table) to set the insertion RRPV, so streaming/no-reuse PCs (lbm, mcf, milc) are inserted near-LRU while high-reuse PCs are inserted near-MRU. Crucially, before actually evicting a max-RRPV candidate, we spend a single upper-level query to check if that block is still resident in L1/L2 (the inclusive-hierarchy blind-spot the LRU parent suffers less from); if so we give it one reprieve instead of silently back-invalidating a still-hot upper-level line, protecting IPC on traces with heavy L1/L2 reuse that the LLC alone can't see.
+
+L2_POLICY: lru
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Signature per block (PC hash)", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT (signature history counter table)", "entries": 32, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "hierarchy_view.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+  const long NUM_SET;
+  const long NUM_WAY;
+
+  static constexpr int RRPV_BITS = 2;
+  static constexpr uint8_t RRPV_MAX = (1 << RRPV_BITS) - 1; // 3
+
+  static constexpr int SIG_BITS = 5;
+  static constexpr int SIG_SIZE = 1 << SIG_BITS; // 32
+  static constexpr uint8_t SIG_MASK = SIG_SIZE - 1;
+
+  static constexpr int SHCT_BITS = 3;
+  static constexpr uint8_t SHCT_MAX = (1 << SHCT_BITS) - 1; // 7
+
+  std::vector<uint8_t> rrpv; // NUM_SET*NUM_WAY, values 0..3
+  std::vector<uint8_t> sig;  // NUM_SET*NUM_WAY, values 0..31
+  std::vector<uint8_t> shct; // SIG_SIZE, values 0..7
+
+  champsim::hierarchy_view view;
+
+  static uint8_t hash_pc(champsim::address ip);
+
+public:
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                    champsim::address full_addr, access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                 champsim::address victim_addr, access_type type, uint8_t hit);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                               champsim::address victim_addr, access_type type);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), RRPV_MAX),
+      sig(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), 0),
+      shct(static_cast<std::size_t>(SIG_SIZE), 1), // start weak-reuse
+      view(cache)
+{
+}
+
+uint8_t CANDIDATE_POLICY::hash_pc(champsim::address ip)
+{
+  uint64_t v = ip.to<uint64_t>();
+  v ^= v >> 13;
+  v ^= v >> 23;
+  return static_cast<uint8_t>(v & SIG_MASK);
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                                    champsim::address ip, champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  auto base = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY);
+  bool queried = false;
+
+  while (true) {
+    long found = -1;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (rrpv[base + static_cast<std::size_t>(w)] == RRPV_MAX) {
+        found = w;
+        break;
+      }
+    }
+
+    if (found >= 0) {
+      if (!queried && current_set[found].valid) {
+        queried = true;
+        bool resident = view.upper_resident(current_set[found].address);
+        if (resident) {
+          // Still live in L1/L2 even though the LLC saw no hit: give it one
+          // extra round instead of silently back-invalidating a hot line.
+          rrpv[base + static_cast<std::size_t>(found)] = RRPV_MAX - 1;
+          continue;
+        }
+      }
+
+      // Train the signature history counter table on the outcome of this
+      // block before it is evicted.
+      uint8_t s = sig[base + static_cast<std::size_t>(found)];
+      if (current_set[found].reused) {
+        if (shct[s] < SHCT_MAX)
+          shct[s]++;
+      } else {
+        if (shct[s] > 0)
+          shct[s]--;
+      }
+      return found;
+    }
+
+    // Age every line in the set and retry.
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (rrpv[base + static_cast<std::size_t>(w)] < RRPV_MAX)
+        rrpv[base + static_cast<std::size_t>(w)]++;
+    }
+  }
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)ip;
+  (void)victim_addr;
+  (void)type;
+
+  if (hit) {
+    auto idx = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
+    rrpv[idx] = 0;
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)victim_addr;
+
+  auto idx = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
+
+  uint8_t s = (type == access_type::WRITE) ? static_cast<uint8_t>(0) : hash_pc(ip);
+  sig[idx] = s;
+
+  uint8_t conf = shct[s];
+  uint8_t insert_rrpv;
+  if (type == access_type::PREFETCH) {
+    insert_rrpv = RRPV_MAX; // conservative without confirmed reuse evidence
+  } else if (conf >= 5) {
+    insert_rrpv = 0;
+  } else if (conf >= 2) {
+    insert_rrpv = static_cast<uint8_t>(RRPV_MAX - 1);
+  } else {
+    insert_rrpv = RRPV_MAX;
+  }
+  rrpv[idx] = insert_rrpv;
+}
+```

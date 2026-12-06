@@ -1,0 +1,3 @@
+The canary escape valve gave a small net win (fitness 1.0277 vs 1.0274), mainly helping cactusADM (1.076→1.082) by rescuing hot-but-aliased blocks that the binary dead flag had been wrongly evicting. However it hurt lbm (0.994→0.989) and milc (1.029→1.027), since the periodic 1-in-8 queries reintroduced wasted reprieve checks/traffic on truly streaming blocks that SHiP correctly flagged as dead. Net: helps inclusion-sensitive traces, slightly regresses pure-streaming ones.
+
+Suggestion: make the canary rate adaptive—trigger escape queries based on recent rescue success rate (e.g., via a saturating counter per flagged block or stream), rather than a fixed global 1-in-8 ratio.

@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g01_03, fitness 0.9249. Idea: Keep the SHiP-lite core (a 5-bit PC signature stored per block indexes a tiny 32-entry SHCT that predicts insertion RRPV from local reuse), but fix SHiP's main weakness under strict inclusion: an L2/L1-resident, actively re-referenced block looks \"dead\" to the LLC purely because its hits never reach this level. At eviction time we issue a bounded (\u22642) query to the upper levels; if the chosen victim is still resident and has been re-referenced above, we give it one RRPV reprieve and evict the next-oldest candidate instead, avoiding a needless back-invalidation while SHiP training (based on the block's own local `reused` bit) continues unaffected.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 0.960 | 1.15 | 0.88 |\n| 654.roms_s-1613B | 1.083 | 1.057 | 2.35 | 2.89 |\n| 436.cactusADM-1804B | 1.071 | 0.892 | 5.79 | 11.38 |\n| 481.wrf-1281B | 0.992 | 0.904 | 8.62 | 12.44 |\n| 471.omnetpp-188B | 1.005 | 0.921 | 19.43 | 21.97 |\n| 433.milc-337B | 1.029 | 1.002 | 18.48 | 25.75 |\n| 470.lbm-1274B | 0.995 | 0.776 | 39.04 | 56.77 |\n| 605.mcf_s-1644B | 0.997 | 0.914 | 80.42 | 133.85 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

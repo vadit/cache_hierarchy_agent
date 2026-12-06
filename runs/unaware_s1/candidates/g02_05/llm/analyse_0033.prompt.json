@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_lru, fitness 1.0000. Idea: The repository lru policy (baseline bl07_incl_l2lru512k_llclru).\nNew: g02_05, fitness 0.9265. Idea: Replace the parent's LRU stack with an SRRIP-based RRPV scheme whose insertion value is predicted by a light-weight SHiP-style PC-signature table (5-bit signature, 32-entry 2-bit SHCT), and whose victim-selection explicitly prefers evicting blocks that have never been re-referenced in the LLC (the free `reused` bit) over ones that have, protecting blocks the inclusive L1/L2 keep hitting. This combines signature-driven dead-block prediction with reuse-aware tie-breaking, targeting both compulsory-miss-heavy streaming traces (mcf, lbm, milc) and reuse-heavy traces (omnetpp, cactusADM) that plain LRU under/over-protects.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.000 | 0.945 | 1.19 | 1.15 |\n| 654.roms_s-1613B | 1.000 | 1.062 | 2.34 | 3.04 |\n| 436.cactusADM-1804B | 1.000 | 0.933 | 4.82 | 9.82 |\n| 481.wrf-1281B | 1.000 | 0.914 | 8.49 | 12.19 |\n| 471.omnetpp-188B | 1.000 | 0.822 | 21.99 | 31.26 |\n| 433.milc-337B | 1.000 | 1.022 | 18.13 | 24.94 |\n| 470.lbm-1274B | 1.000 | 0.777 | 38.92 | 56.49 |\n| 605.mcf_s-1644B | 1.000 | 0.971 | 77.16 | 123.94 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

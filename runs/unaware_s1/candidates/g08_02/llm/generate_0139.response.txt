@@ -1,0 +1,326 @@
+IDEA: Replace the parent's binary PSEL duel (threshold 3 vs 7) with a 3-way competitive duel among three candidate stall-protection thresholds {3,5,7}, using three leader-set groups and three independently-decaying miss counters. Follower sets adopt whichever threshold currently has the lowest measured miss count, letting the policy express an intermediate "medium patience" choice for borderline traces (wrf, lbm, gromacs) instead of being forced to pick one of two extremes, directly implementing the parent analysis's own suggested fix.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Per-set stall counter", "entries": 2048, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT saturating counters", "entries": 16384, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "SHiP sampler entries (tag+ip-sig+recency+valid/used)", "entries": 1024, "bits_per_entry": 32, "reads_per_access": 0.1, "writes_per_access": 0.1},
+  {"name": "3-way duel miss counters", "entries": 3, "bits_per_entry": 10, "reads_per_access": 1, "writes_per_access": 0.05}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/bits.h"
+#include "msl/fwcounter.h"
+#include "msl/stat_methods.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
+
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SHCT_SIZE = 16384;
+  static constexpr unsigned SHCT_PRIME = 16381;
+  static constexpr unsigned SHCT_MAX = 7;
+
+  // Three candidate stall-counter saturation thresholds, chosen per-set via
+  // a 3-way competitive set-dueling mechanism trained on real LLC miss
+  // outcomes. This replaces the parent's binary {3,7} duel with {3,5,7},
+  // allowing an intermediate "medium patience" choice for traces that are
+  // borderline between fast-forcing and slow-forcing aging.
+  static constexpr std::array<uint8_t, 3> STALL_THRESH = {3, 5, 7};
+
+  static constexpr uint16_t MISS_CNT_MAX = 1023;
+
+  // sampler structure
+  class SAMPLER_class
+  {
+  public:
+    bool valid = false;
+    bool used = false;
+    champsim::address address{};
+    champsim::address ip{};
+    uint64_t last_used = 0;
+  };
+
+  long NUM_SET, NUM_WAY;
+  uint64_t access_count = 0;
+
+  // sampler
+  std::vector<SAMPLER_class> sampler;
+  std::vector<int> rrpv_values;
+  champsim::msl::categorizer<long> set_categorizer;
+  champsim::data::bits sampler_tag_bits;
+
+  // per-set stall counter bounding how many consecutive "protect reused
+  // blocks" aging rounds may occur before a set is forced to fully age
+  // (including reused blocks). Its effective saturation point is chosen
+  // per-set by the 3-way competitive duel below.
+  std::vector<uint8_t> stall_counter;
+
+  // 3-way competitive duel: one running miss counter per candidate
+  // threshold, each trained only from misses observed in that threshold's
+  // leader sets. Followers adopt whichever threshold currently has the
+  // fewest misses. Counters periodically halve (decay) once any of them
+  // saturates, so the duel can track phase changes.
+  std::array<uint16_t, 3> miss_cnt{0, 0, 0};
+
+  // prediction table structure
+  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  enum class leader_kind_t { LOW, MID, HIGH, FOLLOWER };
+  leader_kind_t leader_kind(long set) const;
+  uint8_t get_stall_max(long set) const;
+  void train_miss(int idx);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+
+  // use this function to print out your own stats at the end of simulation
+  // void replacement_final_stats() {}
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+#include "champsim.h"
+
+// initialize replacement state
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),
+      sampler_tag_bits(cache->OFFSET_BITS), stall_counter(static_cast<std::size_t>(NUM_SET), 0)
+{
+  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });
+}
+
+int& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+// Classify a set as one of three small, non-overlapping dueling leader
+// groups (each ~1/64 of sets) or as a follower that adopts whichever
+// threshold is currently winning the competitive duel below.
+CANDIDATE_POLICY::leader_kind_t CANDIDATE_POLICY::leader_kind(long set) const
+{
+  long m = set & 63;
+  if (m == 0)
+    return leader_kind_t::LOW;
+  if (m == 21)
+    return leader_kind_t::MID;
+  if (m == 42)
+    return leader_kind_t::HIGH;
+  return leader_kind_t::FOLLOWER;
+}
+
+void CANDIDATE_POLICY::train_miss(int idx)
+{
+  if (miss_cnt[static_cast<std::size_t>(idx)] >= MISS_CNT_MAX) {
+    for (auto& c : miss_cnt)
+      c = static_cast<uint16_t>(c >> 1);
+  }
+  ++miss_cnt[static_cast<std::size_t>(idx)];
+}
+
+uint8_t CANDIDATE_POLICY::get_stall_max(long set) const
+{
+  switch (leader_kind(set)) {
+  case leader_kind_t::LOW:
+    return STALL_THRESH[0];
+  case leader_kind_t::MID:
+    return STALL_THRESH[1];
+  case leader_kind_t::HIGH:
+    return STALL_THRESH[2];
+  default: {
+    // Follower sets: pick whichever threshold has the fewest recent
+    // leader-set misses (i.e. is currently performing best).
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < miss_cnt.size(); ++i) {
+      if (miss_cnt[i] < miss_cnt[best])
+        best = i;
+    }
+    return STALL_THRESH[best];
+  }
+  }
+}
+
+// find replacement victim
+//
+// Same SRRIP/SHiP-lite base as the parent: among RRPV==maxRRPV candidates,
+// prefer evicting a block that was never reused in the LLC over one that
+// was (reused blocks are likely still hot in L2/L1, so evicting them
+// triggers a costly inclusion back-invalidation). When no block is yet at
+// maxRRPV, the aging sweep skips incrementing RRPV for reused blocks so
+// they age more slowly than never-reused SHiP-inserted blocks.
+//
+// A small per-set stall counter bounds how many consecutive times this
+// protection may be applied before we force a full aging sweep that also
+// ages reused blocks, so stale-but-reused blocks cannot camp forever. The
+// saturation point of that counter is chosen per-set by a 3-way
+// competitive set-dueling mechanism trained on real LLC miss outcomes,
+// letting sets pick whichever of {3,5,7} currently minimises misses.
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                       champsim::address full_addr, access_type type)
+{
+  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  const uint8_t stall_max = get_stall_max(set);
+
+  for (int round = 0; round < 3; ++round) {
+    long victim = -1;
+    long any_at_max = -1;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      int rrpv = *std::next(begin, w);
+      if (rrpv == maxRRPV) {
+        if (any_at_max == -1)
+          any_at_max = w;
+        if (!current_set[w].reused) {
+          victim = w;
+          break;
+        }
+      }
+    }
+    if (victim != -1)
+      return victim;
+    if (any_at_max != -1)
+      return any_at_max; // all maxRRPV candidates have been reused; must still evict one
+
+    // No block has reached maxRRPV yet: age the set.
+    int cur_max = 0;
+    for (long w = 0; w < NUM_WAY; ++w)
+      cur_max = std::max(cur_max, *std::next(begin, w));
+    int delta = maxRRPV - cur_max;
+    if (delta == 0)
+      delta = 1; // safety: force progress if something unexpected happened
+
+    bool force_full_age = (stall_counter[static_cast<std::size_t>(set)] >= stall_max);
+
+    bool progressed = false;
+    if (!force_full_age) {
+      for (long w = 0; w < NUM_WAY; ++w) {
+        if (!current_set[w].reused) {
+          *std::next(begin, w) += delta;
+          progressed = true;
+        }
+      }
+    }
+
+    if (force_full_age || !progressed) {
+      // Either the stall budget for this set is exhausted, or every block
+      // in the set is reused: in both cases age everyone so progress is
+      // guaranteed and reused blocks eventually become evictable.
+      for (long w = 0; w < NUM_WAY; ++w)
+        *std::next(begin, w) += delta;
+      stall_counter[static_cast<std::size_t>(set)] = 0;
+    } else {
+      if (stall_counter[static_cast<std::size_t>(set)] < stall_max)
+        ++stall_counter[static_cast<std::size_t>(set)];
+    }
+  }
+
+  // Should not be reached, but guarantee a valid way is always returned.
+  return 0;
+}
+
+// called on every cache hit and cache fill
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                    champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  using namespace champsim::data::data_literals;
+
+  // Train the 3-way competitive duel from ground-truth LLC miss outcomes
+  // observed in the leader sets. Each leader group's miss counter is
+  // incremented only by misses occurring in its own sets; followers adopt
+  // whichever threshold currently has the lowest count.
+  if (!hit) {
+    auto lk = leader_kind(set);
+    if (lk == leader_kind_t::LOW)
+      train_miss(0);
+    else if (lk == leader_kind_t::MID)
+      train_miss(1);
+    else if (lk == leader_kind_t::HIGH)
+      train_miss(2);
+  }
+
+  // update sampler
+  if (set_categorizer.get_sample_category(set) == 0) {
+    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);
+    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);
+    auto s_set_end = std::next(s_set_begin, NUM_WAY);
+
+    // check hit
+    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {
+      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);
+    });
+    if (match != s_set_end) {
+      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+      SHCT[triggering_cpu][SHCT_idx] -= 1;
+
+      match->used = true;
+    } else {
+      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });
+
+      if (!match->used) {
+        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+        SHCT[triggering_cpu][SHCT_idx] += 1;
+      }
+
+      match->valid = true;
+      match->address = full_addr;
+      match->ip = ip;
+      match->used = false;
+    }
+
+    // update LRU state
+    match->last_used = access_count++;
+  }
+
+  if (hit)
+    get_rrpv(set, way) = 0;
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                  access_type type)
+{
+  // handle writeback access
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    return;
+  }
+
+  using namespace champsim::data::data_literals;
+  // SHIP prediction
+  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+
+  get_rrpv(set, way) = maxRRPV - 1;
+  if (SHCT[triggering_cpu][SHCT_idx].is_max())
+    get_rrpv(set, way) = maxRRPV;
+}
+```

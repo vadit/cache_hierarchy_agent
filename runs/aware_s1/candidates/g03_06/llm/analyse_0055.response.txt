@@ -1,0 +1,3 @@
+The change didn't help overall (fitness dropped 1.0260→1.0242). It was neutral on gromacs, roms_s, wrf, lbm (the "one-shot" cap rarely triggered or wasn't the bottleneck), but hurt cactusADM (1.072→1.062) and mcf_s (1.013→1.008), where lines likely get rescued once, evicted, then refetched and legitimately reused again later — the single-reprieve-per-residency rule wrongly denies a second valid rescue, increasing back-invalidations/MPKI versus the parent.
+
+Suggestion: instead of a permanent one-shot flag, allow re-arming the reprieve bit after some cooldown (e.g., after N other evictions or on next upper-level access), so repeated streaming lines are still capped but genuinely hot lines in cactusADM/mcf can be rescued more than once.

@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g03_02, fitness 1.0283. Idea: Keep the parent's SHiP-lite insertion predictor and SRRIP aging unchanged, but change *victim selection* among RRPV==max ties. The LLC already tracks a free per-block `reused` bit (set on any demand hit since fill); a block that was hit even once in the LLC is empirically far more likely to be re-referenced than a block the SHiP predictor merely guessed would survive. So in `find_victim`, after aging, scan the maxRRPV candidates and prefer evicting one that has `reused==false`; only if every maxRRPV candidate has been reused do we fall back to evicting the first one as before. This gives dead blocks (the vast majority, especially SHiP-mispredicted ones) priority for eviction over blocks with proven reuse, at zero extra storage cost, and should especially help traces where SHiP's PC-signature prediction is noisy (wrf, cactusADM, lbm, mcf) because it adds a second, direct evidence-based signal that overrides a bad prediction.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 1.022 | 0.98 | 0.17 |\n| 654.roms_s-1613B | 1.083 | 1.076 | 2.36 | 2.60 |\n| 436.cactusADM-1804B | 1.071 | 1.107 | 4.23 | 4.26 |\n| 481.wrf-1281B | 0.992 | 0.993 | 7.44 | 6.62 |\n| 471.omnetpp-188B | 1.005 | 1.002 | 16.87 | 11.79 |\n| 433.milc-337B | 1.029 | 1.029 | 18.08 | 20.17 |\n| 470.lbm-1274B | 0.995 | 0.995 | 28.47 | 15.19 |\n| 605.mcf_s-1644B | 0.997 | 1.008 | 73.14 | 34.92 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

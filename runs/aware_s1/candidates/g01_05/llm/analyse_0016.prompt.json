@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_lru, fitness 1.0000. Idea: The repository lru policy (baseline bl07_incl_l2lru512k_llclru).\nNew: g01_05, fitness 1.0149. Idea: Keep the SHIP-lite reuse predictor (PC-signature trained SHCT driving RRIP insertion) but add an inclusion-aware \"second chance\" at eviction time: before evicting the SRRIP-max-RRPV candidate, query the L2/L1 view; if that block is still resident upstream *and* has been re-referenced there, it is clearly useful to the core even though it looks dead to the LLC, so instead of evicting it we demote it one notch and keep scanning (capped at 2 queries per eviction to bound traffic). This directly targets the inclusion-victim problem the task highlights, protecting blocks the L2/L1 are actively reusing while still letting genuinely cold blocks (confirmed by the query) be evicted promptly, and should help high-reuse/low-LLC-hit traces (e.g. wrf, cactusADM, gromacs) without hurting streaming traces like lbm/milc where upper-level reuse is rare.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.000 | 0.975 | 1.09 | 0.72 |\n| 654.roms_s-1613B | 1.000 | 1.037 | 2.52 | 2.09 |\n| 436.cactusADM-1804B | 1.000 | 1.127 | 3.92 | 3.10 |\n| 481.wrf-1281B | 1.000 | 0.984 | 7.55 | 5.74 |\n| 471.omnetpp-188B | 1.000 | 0.965 | 18.57 | 17.11 |\n| 433.milc-337B | 1.000 | 1.014 | 18.39 | 17.35 |\n| 470.lbm-1274B | 1.000 | 0.842 | 35.46 | 35.29 |\n| 605.mcf_s-1644B | 1.000 | 1.218 | 68.73 | 77.80 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

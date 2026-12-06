@@ -1,0 +1,160 @@
+{
+ "id": "g08_01",
+ "generation": 8,
+ "status": "evaluated",
+ "operator": "crossover",
+ "parents": [
+  "g07_03",
+  "g06_02"
+ ],
+ "repairs": 0,
+ "response_text": "IDEA: Combine Parent B's sticky-hysteresis PSEL cap selection (stable, debounced grace-cap for reused blocks, avoiding flip-flopping on borderline traces like wrf/cactusADM) with a refined version of Parent A's idea of weighting PSEL training by eviction cost. Instead of weighting by the noisy \"reused\" bit alone (which fires after even a single hit and gave Parent A almost no signal), we weight by whether the evicted victim's *protect-grace counter* was non-zero \u2014 i.e. the block had already survived at least one protected aging round, a much stronger and less noisy indicator that eviction is costly (likely to trigger an inclusion back-invalidation of still-hot L1/L2 data). This gives the dueling mechanism Parent B's stability plus a sharper, lower-noise training signal on exactly the traces (mcf, omnetpp, cactusADM) where raw hit/miss counts alone misclassify the threshold. We also shrink the SHiP sampler's per-entry footprint (round-robin replacement instead of per-entry LRU timestamps, and store only a truncated 24-bit address tag + 14-bit SHCT index) to keep storage well under budget while widening the tag enough to limit aliasing.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Protect-grace counter per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Last-victim protect level per set\", \"entries\": 2048, \"bits_per_entry\": 2, \"reads_per_access\": 0.2, \"writes_per_access\": 0.2},\n  {\"name\": \"PSEL counter\", \"entries\": 1, \"bits_per_entry\": 10, \"reads_per_access\": 0.05, \"writes_per_access\": 0.02},\n  {\"name\": \"Follower cap register\", \"entries\": 1, \"bits_per_entry\": 2, \"reads_per_access\": 0.05, \"writes_per_access\": 0.01},\n  {\"name\": \"SHCT table\", \"entries\": 16384, \"bits_per_entry\": 3, \"reads_per_access\": 0.3, \"writes_per_access\": 0.03},\n  {\"name\": \"SHiP sampler entries (valid+used+addr_tag+ip_sig)\", \"entries\": 1024, \"bits_per_entry\": 40, \"reads_per_access\": 0.03, \"writes_per_access\": 0.03},\n  {\"name\": \"Sampler round-robin pointer\", \"entries\": 64, \"bits_per_entry\": 4, \"reads_per_access\": 0.03, \"writes_per_access\": 0.03}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/fwcounter.h\"\n#include \"msl/stat_methods.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  static constexpr int maxRRPV = 3;\n\n  // protect-grace counter bounds (per-block)\n  static constexpr uint8_t PROTECT_HARD_MAX = 3;\n  static constexpr uint8_t PROTECT_CAP_TIGHT = 1;  // aggressive aging cap (omnetpp-like)\n  static constexpr uint8_t PROTECT_CAP_LOOSE = 3;  // lenient aging cap (mcf-like)\n\n  // SHiP-lite sampler + SHCT\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n\n  // PSEL set-dueling with sticky hysteresis\n  static constexpr uint16_t PSEL_MAX = 1023;\n  static constexpr uint16_t PSEL_MID = 512;\n  static constexpr uint16_t PSEL_HIGH = 640; // switch followers to LOOSE only above this\n  static constexpr uint16_t PSEL_LOW = 384;  // switch followers to TIGHT only below this\n  static constexpr long LEADER_SPACING = 64; // 1 tight + 1 loose leader set per 64 sets\n\n  class CANDIDATE_POLICY_SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    uint32_t addr_tag = 0; // truncated block-address tag (24 bits logically)\n    uint32_t ip_sig = 0;   // SHCT index derived from IP (14 bits logically)\n  };\n\n  long NUM_SET, NUM_WAY;\n\n  uint16_t PSEL = PSEL_MID;\n  uint8_t follower_cap = PROTECT_CAP_LOOSE;\n\n  std::vector<int> rrpv_values;\n  std::vector<uint8_t> protect_cnt;\n  std::vector<uint8_t> last_victim_protect; // per-set: protect_cnt of most recently selected victim\n\n  std::vector<CANDIDATE_POLICY_SAMPLER_class> sampler;\n  std::vector<uint8_t> sampler_rr_ptr;\n  champsim::data::bits sampler_tag_bits;\n  champsim::msl::categorizer<long> set_categorizer;\n\n  std::vector<std::array<champsim::msl::fwcounter<3>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  int& get_rrpv(long set, long way);\n  uint8_t& get_protect(long set, long way);\n\n  bool is_tight_leader(long set) const;\n  bool is_loose_leader(long set) const;\n  uint8_t get_cap(long set);\n  void train_psel(long set, uint16_t weight);\n\n  uint32_t addr_tag_of(champsim::address a) const;\n  uint32_t ip_sig_of(champsim::address ip) const;\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // void replacement_final_stats() {}\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      protect_cnt(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0}),\n      last_victim_protect(static_cast<std::size_t>(NUM_SET), uint8_t{0}),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      sampler_rr_ptr(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS, uint8_t{0}),\n      sampler_tag_bits(cache->OFFSET_BITS), set_categorizer(champsim::msl::get_sample_rate(NUM_SET))\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\nuint8_t& CANDIDATE_POLICY::get_protect(long set, long way) { return protect_cnt.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nbool CANDIDATE_POLICY::is_tight_leader(long set) const { return (set % LEADER_SPACING) == 0; }\nbool CANDIDATE_POLICY::is_loose_leader(long set) const { return (set % LEADER_SPACING) == (LEADER_SPACING / 2); }\n\nuint32_t CANDIDATE_POLICY::addr_tag_of(champsim::address a) const\n{\n  return static_cast<uint32_t>(a.slice_upper(sampler_tag_bits).to<uint64_t>() & 0xFFFFFFu);\n}\n\nuint32_t CANDIDATE_POLICY::ip_sig_of(champsim::address ip) const\n{\n  using namespace champsim::data::data_literals;\n  return static_cast<uint32_t>(ip.slice_lower<32_b>().to<uint64_t>() % SHCT_PRIME);\n}\n\n// Follower sets resolve their grace cap through a hysteretic dead-zone\n// (sticky register), just like Parent B, so transient PSEL fluctuations\n// near the midpoint do not flip the decision on every access.\nuint8_t CANDIDATE_POLICY::get_cap(long set)\n{\n  if (is_tight_leader(set))\n    return PROTECT_CAP_TIGHT;\n  if (is_loose_leader(set))\n    return PROTECT_CAP_LOOSE;\n\n  if (PSEL >= PSEL_HIGH)\n    follower_cap = PROTECT_CAP_LOOSE;\n  else if (PSEL <= PSEL_LOW)\n    follower_cap = PROTECT_CAP_TIGHT;\n  // else: keep previous follower_cap (hysteresis dead-zone)\n\n  return follower_cap;\n}\n\n// Trains PSEL from real miss outcomes in the leader sets, weighted by how\n// costly the just-evicted victim appeared to be: weight 2 if the victim\n// had already consumed at least one unit of protect-grace (i.e. it was\n// actively protected by the policy because it looked \"reused\", a much\n// stronger signal than a bare reused-bit check), weight 1 otherwise.\nvoid CANDIDATE_POLICY::train_psel(long set, uint16_t weight)\n{\n  if (is_tight_leader(set)) {\n    PSEL = static_cast<uint16_t>(std::min<uint32_t>(static_cast<uint32_t>(PSEL) + weight, PSEL_MAX));\n  } else if (is_loose_leader(set)) {\n    PSEL = static_cast<uint16_t>((PSEL > weight) ? PSEL - weight : 0);\n  }\n}\n\n// find replacement victim\n//\n// SRRIP aging with bounded per-block protect-grace for blocks marked\n// \"reused\" (still hot in L2/L1): during an aging sweep, a reused block may\n// skip incrementing its RRPV up to `cap` times before it must age like any\n// other block. The cap comes from DRRIP-style leader/follower set dueling\n// (hysteretic, from Parent B). We also record the chosen victim's grace\n// level so update_replacement_state can weight PSEL training by how\n// \"exhausted\" that victim's protection already was.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                                    champsim::address full_addr, access_type type)\n{\n  auto rrpv_begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto protect_begin = std::next(std::begin(protect_cnt), set * NUM_WAY);\n  const uint8_t cap = get_cap(set);\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int rrpv = *std::next(rrpv_begin, w);\n      if (rrpv == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        bool protected_block = current_set[w].reused && (*std::next(protect_begin, w) < cap);\n        if (!protected_block) {\n          victim = w;\n          break;\n        }\n      }\n    }\n    if (victim != -1) {\n      last_victim_protect[static_cast<std::size_t>(set)] = *std::next(protect_begin, victim);\n      return victim;\n    }\n    if (any_at_max != -1) {\n      last_victim_protect[static_cast<std::size_t>(set)] = *std::next(protect_begin, any_at_max);\n      return any_at_max; // all maxRRPV candidates currently protected; must still evict one\n    }\n\n    // No block has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max(cur_max, *std::next(rrpv_begin, w));\n    int delta = maxRRPV - cur_max;\n    if (delta == 0)\n      delta = 1;\n\n    bool progressed = false;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      bool protected_block = current_set[w].reused && (*std::next(protect_begin, w) < cap);\n      if (!protected_block) {\n        *std::next(rrpv_begin, w) += delta;\n        if (current_set[w].reused)\n          *std::next(protect_begin, w) = 0; // just paid its exhaustion cost; start fresh\n        progressed = true;\n      } else {\n        auto& pc = *std::next(protect_begin, w);\n        if (pc < PROTECT_HARD_MAX)\n          ++pc; // consume one unit of grace for this skip\n      }\n    }\n    if (!progressed) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        *std::next(rrpv_begin, w) += delta;\n        *std::next(protect_begin, w) = PROTECT_HARD_MAX;\n      }\n    }\n  }\n\n  last_victim_protect[static_cast<std::size_t>(set)] = *std::next(protect_begin, 0);\n  return 0;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                 champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  // Train PSEL from ground-truth LLC miss outcomes in leader sets, weighted\n  // by whether the just-evicted victim (chosen in find_victim, which runs\n  // before this call on a miss) had already consumed protect-grace --\n  // a stronger, lower-noise indicator of a costly eviction than a bare\n  // reused-bit check.\n  if (!hit) {\n    uint16_t weight = (last_victim_protect[static_cast<std::size_t>(set)] > 0) ? 2 : 1;\n    train_psel(set, weight);\n  }\n\n  // SHiP-lite sampler update (only for sampled sets)\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    uint32_t tag = addr_tag_of(full_addr);\n    auto match = std::find_if(s_set_begin, s_set_end, [tag](const auto& x) { return x.valid && x.addr_tag == tag; });\n\n    if (match != s_set_end) {\n      SHCT[triggering_cpu][match->ip_sig] -= 1;\n      match->used = true;\n    } else {\n      auto ptr_idx = s_idx + champsim::msl::get_num_samples(NUM_SET) * triggering_cpu;\n      auto& ptr = sampler_rr_ptr[static_cast<std::size_t>(ptr_idx)];\n      match = std::next(s_set_begin, ptr);\n      ptr = static_cast<uint8_t>((ptr + 1) % NUM_WAY);\n\n      if (match->valid && !match->used) {\n        SHCT[triggering_cpu][match->ip_sig] += 1;\n      }\n\n      match->valid = true;\n      match->used = false;\n      match->addr_tag = tag;\n      match->ip_sig = ip_sig_of(ip);\n    }\n  }\n\n  if (hit) {\n    get_rrpv(set, way) = 0;\n    get_protect(set, way) = 0; // real hit refreshes full protection grace\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                               champsim::address victim_addr, access_type type)\n{\n  get_protect(set, way) = 0;\n\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  // SHIP prediction\n  uint32_t sig = ip_sig_of(ip);\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][sig].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n```",
+ "idea": "Combine Parent B's sticky-hysteresis PSEL cap selection (stable, debounced grace-cap for reused blocks, avoiding flip-flopping on borderline traces like wrf/cactusADM) with a refined version of Parent A's idea of weighting PSEL training by eviction cost. Instead of weighting by the noisy \"reused\" bit alone (which fires after even a single hit and gave Parent A almost no signal), we weight by whether the evicted victim's *protect-grace counter* was non-zero \u2014 i.e. the block had already survived at least one protected aging round, a much stronger and less noisy indicator that eviction is costly (likely to trigger an inclusion back-invalidation of still-hot L1/L2 data). This gives the dueling mechanism Parent B's stability plus a sharper, lower-noise training signal on exactly the traces (mcf, omnetpp, cactusADM) where raw hit/miss counts alone misclassify the threshold. We also shrink the SHiP sampler's per-entry footprint (round-robin replacement instead of per-entry LRU timestamps, and store only a truncated 24-bit address tag + 14-bit SHCT index) to keep storage well under budget while widening the tag enough to limit aliasing.",
+ "l2_policy": "lru",
+ "storage_bits": 225548,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Protect-grace counter per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Last-victim protect level per set",
+   "entries": 2048,
+   "bits_per_entry": 2,
+   "bits": 4096,
+   "reads_per_access": 0.2,
+   "writes_per_access": 0.2
+  },
+  {
+   "name": "PSEL counter",
+   "entries": 1,
+   "bits_per_entry": 10,
+   "bits": 10,
+   "reads_per_access": 0.05,
+   "writes_per_access": 0.02
+  },
+  {
+   "name": "Follower cap register",
+   "entries": 1,
+   "bits_per_entry": 2,
+   "bits": 2,
+   "reads_per_access": 0.05,
+   "writes_per_access": 0.01
+  },
+  {
+   "name": "SHCT table",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 0.3,
+   "writes_per_access": 0.03
+  },
+  {
+   "name": "SHiP sampler entries (valid+used+addr_tag+ip_sig)",
+   "entries": 1024,
+   "bits_per_entry": 40,
+   "bits": 40960,
+   "reads_per_access": 0.03,
+   "writes_per_access": 0.03
+  },
+  {
+   "name": "Sampler round-robin pointer",
+   "entries": 64,
+   "bits_per_entry": 4,
+   "bits": 256,
+   "reads_per_access": 0.03,
+   "writes_per_access": 0.03
+  }
+ ],
+ "header": "#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/fwcounter.h\"\n#include \"msl/stat_methods.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  static constexpr int maxRRPV = 3;\n\n  // protect-grace counter bounds (per-block)\n  static constexpr uint8_t PROTECT_HARD_MAX = 3;\n  static constexpr uint8_t PROTECT_CAP_TIGHT = 1;  // aggressive aging cap (omnetpp-like)\n  static constexpr uint8_t PROTECT_CAP_LOOSE = 3;  // lenient aging cap (mcf-like)\n\n  // SHiP-lite sampler + SHCT\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n\n  // PSEL set-dueling with sticky hysteresis\n  static constexpr uint16_t PSEL_MAX = 1023;\n  static constexpr uint16_t PSEL_MID = 512;\n  static constexpr uint16_t PSEL_HIGH = 640; // switch followers to LOOSE only above this\n  static constexpr uint16_t PSEL_LOW = 384;  // switch followers to TIGHT only below this\n  static constexpr long LEADER_SPACING = 64; // 1 tight + 1 loose leader set per 64 sets\n\n  class CANDIDATE_POLICY_SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    uint32_t addr_tag = 0; // truncated block-address tag (24 bits logically)\n    uint32_t ip_sig = 0;   // SHCT index derived from IP (14 bits logically)\n  };\n\n  long NUM_SET, NUM_WAY;\n\n  uint16_t PSEL = PSEL_MID;\n  uint8_t follower_cap = PROTECT_CAP_LOOSE;\n\n  std::vector<int> rrpv_values;\n  std::vector<uint8_t> protect_cnt;\n  std::vector<uint8_t> last_victim_protect; // per-set: protect_cnt of most recently selected victim\n\n  std::vector<CANDIDATE_POLICY_SAMPLER_class> sampler;\n  std::vector<uint8_t> sampler_rr_ptr;\n  champsim::data::bits sampler_tag_bits;\n  champsim::msl::categorizer<long> set_categorizer;\n\n  std::vector<std::array<champsim::msl::fwcounter<3>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  int& get_rrpv(long set, long way);\n  uint8_t& get_protect(long set, long way);\n\n  bool is_tight_leader(long set) const;\n  bool is_loose_leader(long set) const;\n  uint8_t get_cap(long set);\n  void train_psel(long set, uint16_t weight);\n\n  uint32_t addr_tag_of(champsim::address a) const;\n  uint32_t ip_sig_of(champsim::address ip) const;\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      protect_cnt(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0}),\n      last_victim_protect(static_cast<std::size_t>(NUM_SET), uint8_t{0}),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      sampler_rr_ptr(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS, uint8_t{0}),\n      sampler_tag_bits(cache->OFFSET_BITS), set_categorizer(champsim::msl::get_sample_rate(NUM_SET))\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\nuint8_t& CANDIDATE_POLICY::get_protect(long set, long way) { return protect_cnt.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nbool CANDIDATE_POLICY::is_tight_leader(long set) const { return (set % LEADER_SPACING) == 0; }\nbool CANDIDATE_POLICY::is_loose_leader(long set) const { return (set % LEADER_SPACING) == (LEADER_SPACING / 2); }\n\nuint32_t CANDIDATE_POLICY::addr_tag_of(champsim::address a) const\n{\n  return static_cast<uint32_t>(a.slice_upper(sampler_tag_bits).to<uint64_t>() & 0xFFFFFFu);\n}\n\nuint32_t CANDIDATE_POLICY::ip_sig_of(champsim::address ip) const\n{\n  using namespace champsim::data::data_literals;\n  return static_cast<uint32_t>(ip.slice_lower<32_b>().to<uint64_t>() % SHCT_PRIME);\n}\n\n// Follower sets resolve their grace cap through a hysteretic dead-zone\n// (sticky register), just like Parent B, so transient PSEL fluctuations\n// near the midpoint do not flip the decision on every access.\nuint8_t CANDIDATE_POLICY::get_cap(long set)\n{\n  if (is_tight_leader(set))\n    return PROTECT_CAP_TIGHT;\n  if (is_loose_leader(set))\n    return PROTECT_CAP_LOOSE;\n\n  if (PSEL >= PSEL_HIGH)\n    follower_cap = PROTECT_CAP_LOOSE;\n  else if (PSEL <= PSEL_LOW)\n    follower_cap = PROTECT_CAP_TIGHT;\n  // else: keep previous follower_cap (hysteresis dead-zone)\n\n  return follower_cap;\n}\n\n// Trains PSEL from real miss outcomes in the leader sets, weighted by how\n// costly the just-evicted victim appeared to be: weight 2 if the victim\n// had already consumed at least one unit of protect-grace (i.e. it was\n// actively protected by the policy because it looked \"reused\", a much\n// stronger signal than a bare reused-bit check), weight 1 otherwise.\nvoid CANDIDATE_POLICY::train_psel(long set, uint16_t weight)\n{\n  if (is_tight_leader(set)) {\n    PSEL = static_cast<uint16_t>(std::min<uint32_t>(static_cast<uint32_t>(PSEL) + weight, PSEL_MAX));\n  } else if (is_loose_leader(set)) {\n    PSEL = static_cast<uint16_t>((PSEL > weight) ? PSEL - weight : 0);\n  }\n}\n\n// find replacement victim\n//\n// SRRIP aging with bounded per-block protect-grace for blocks marked\n// \"reused\" (still hot in L2/L1): during an aging sweep, a reused block may\n// skip incrementing its RRPV up to `cap` times before it must age like any\n// other block. The cap comes from DRRIP-style leader/follower set dueling\n// (hysteretic, from Parent B). We also record the chosen victim's grace\n// level so update_replacement_state can weight PSEL training by how\n// \"exhausted\" that victim's protection already was.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                                    champsim::address full_addr, access_type type)\n{\n  auto rrpv_begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto protect_begin = std::next(std::begin(protect_cnt), set * NUM_WAY);\n  const uint8_t cap = get_cap(set);\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int rrpv = *std::next(rrpv_begin, w);\n      if (rrpv == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        bool protected_block = current_set[w].reused && (*std::next(protect_begin, w) < cap);\n        if (!protected_block) {\n          victim = w;\n          break;\n        }\n      }\n    }\n    if (victim != -1) {\n      last_victim_protect[static_cast<std::size_t>(set)] = *std::next(protect_begin, victim);\n      return victim;\n    }\n    if (any_at_max != -1) {\n      last_victim_protect[static_cast<std::size_t>(set)] = *std::next(protect_begin, any_at_max);\n      return any_at_max; // all maxRRPV candidates currently protected; must still evict one\n    }\n\n    // No block has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max(cur_max, *std::next(rrpv_begin, w));\n    int delta = maxRRPV - cur_max;\n    if (delta == 0)\n      delta = 1;\n\n    bool progressed = false;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      bool protected_block = current_set[w].reused && (*std::next(protect_begin, w) < cap);\n      if (!protected_block) {\n        *std::next(rrpv_begin, w) += delta;\n        if (current_set[w].reused)\n          *std::next(protect_begin, w) = 0; // just paid its exhaustion cost; start fresh\n        progressed = true;\n      } else {\n        auto& pc = *std::next(protect_begin, w);\n        if (pc < PROTECT_HARD_MAX)\n          ++pc; // consume one unit of grace for this skip\n      }\n    }\n    if (!progressed) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        *std::next(rrpv_begin, w) += delta;\n        *std::next(protect_begin, w) = PROTECT_HARD_MAX;\n      }\n    }\n  }\n\n  last_victim_protect[static_cast<std::size_t>(set)] = *std::next(protect_begin, 0);\n  return 0;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                 champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  // Train PSEL from ground-truth LLC miss outcomes in leader sets, weighted\n  // by whether the just-evicted victim (chosen in find_victim, which runs\n  // before this call on a miss) had already consumed protect-grace --\n  // a stronger, lower-noise indicator of a costly eviction than a bare\n  // reused-bit check.\n  if (!hit) {\n    uint16_t weight = (last_victim_protect[static_cast<std::size_t>(set)] > 0) ? 2 : 1;\n    train_psel(set, weight);\n  }\n\n  // SHiP-lite sampler update (only for sampled sets)\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    uint32_t tag = addr_tag_of(full_addr);\n    auto match = std::find_if(s_set_begin, s_set_end, [tag](const auto& x) { return x.valid && x.addr_tag == tag; });\n\n    if (match != s_set_end) {\n      SHCT[triggering_cpu][match->ip_sig] -= 1;\n      match->used = true;\n    } else {\n      auto ptr_idx = s_idx + champsim::msl::get_num_samples(NUM_SET) * triggering_cpu;\n      auto& ptr = sampler_rr_ptr[static_cast<std::size_t>(ptr_idx)];\n      match = std::next(s_set_begin, ptr);\n      ptr = static_cast<uint8_t>((ptr + 1) % NUM_WAY);\n\n      if (match->valid && !match->used) {\n        SHCT[triggering_cpu][match->ip_sig] += 1;\n      }\n\n      match->valid = true;\n      match->used = false;\n      match->addr_tag = tag;\n      match->ip_sig = ip_sig_of(ip);\n    }\n  }\n\n  if (hit) {\n    get_rrpv(set, way) = 0;\n    get_protect(set, way) = 0; // real hit refreshes full protection grace\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                               champsim::address victim_addr, access_type type)\n{\n  get_protect(set, way) = 0;\n\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  // SHIP prediction\n  uint32_t sig = ip_sig_of(ip);\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][sig].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g08_01/bin/cand_unaware_s1_g08_01",
+ "build_errors": "",
+ "score": {
+  "fitness": 1.0409303554443423,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "471.omnetpp-188B",
+  "worst_speedup": 0.990787780792934,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.016150281840023,
+    "ipc": 2.076659144730432,
+    "llc_demand_mpki": 0.9882899901171001,
+    "l2_demand_mpki": 1.9640399803596,
+    "llc_back_inval_pki": 0.33382999666170005,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0899766831780964,
+    "ipc": 0.9846714036319526,
+    "llc_demand_mpki": 2.21126,
+    "l2_demand_mpki": 2.81264,
+    "llc_back_inval_pki": 2.56648,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.1261973974599504,
+    "ipc": 1.0266572783653383,
+    "llc_demand_mpki": 4.031729838730806,
+    "l2_demand_mpki": 5.193539792258409,
+    "llc_back_inval_pki": 4.205869831765207,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9972112301744815,
+    "ipc": 0.7681425198712323,
+    "llc_demand_mpki": 7.405639925943601,
+    "l2_demand_mpki": 7.5579699244203,
+    "llc_back_inval_pki": 6.5251699347483,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 0.990787780792934,
+    "ipc": 0.3164199081907664,
+    "llc_demand_mpki": 17.276749481697514,
+    "l2_demand_mpki": 21.35433935936982,
+    "llc_back_inval_pki": 13.201119603966413,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.0289815921410355,
+    "ipc": 0.5687325614518067,
+    "llc_demand_mpki": 18.082069276717228,
+    "l2_demand_mpki": 18.57801925687923,
+    "llc_back_inval_pki": 20.121029195158833,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9947477129388174,
+    "ipc": 0.6117611008102439,
+    "llc_demand_mpki": 28.483029430339414,
+    "l2_demand_mpki": 28.666359426672813,
+    "llc_back_inval_pki": 15.327549693449008,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.0926859578616006,
+    "ipc": 0.16957912441990863,
+    "llc_demand_mpki": 69.93077720276891,
+    "l2_demand_mpki": 83.98871664045133,
+    "llc_back_inval_pki": 29.294288828228446,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The change gave mixed results: it helped on omnetpp (0.978\u21920.991) and wrf (0.992\u21920.997), where the grace-counter-weighted PSEL better distinguished costly evictions, but hurt mcf (1.118\u21921.093) and roms/cactusADM slightly, where mcf's huge back-invalidation count (29.29 PKI) suggests the hysteresis cap now resists switching to AGGRESSIVE too strongly, delaying adaptation to mcf's thrashing phase. Net fitness slightly dropped (1.0430\u21921.0409), so stability traded off against mcf's responsiveness. Suggestion: add a fast-override escape\u2014if PSEL saturates strongly AGGRESSIVE despite hysteresis (e.g., mcf-like back-invalidation spikes), bypass the sticky cap immediately rather than waiting for debounce."
+}

@@ -1,0 +1,3 @@
+The change hurt overall (fitness 1.0149 < 1.0236). It helped on wrf, omnetpp, and mcf — traces where sparing cross-level-hot blocks avoided costly back-invalidations. It hurt roms, cactusADM, and milc, and left lbm/gromacs flat — likely because the shrunk 64-set SHIP sampler degraded reuse prediction accuracy, and the bounded 2-candidate sparing mechanism still let high back-invalidation rates persist (e.g., milc, lbm, mcf all show PKI >8), while sacrificing SHIP precision elsewhere outweighed the inclusion-victim benefit.
+
+Suggestion: restore the original sampler size and instead make the cross-level query adaptive (triggered only when back-invalidation rate exceeds a threshold), isolating the fix from SHIP accuracy loss.

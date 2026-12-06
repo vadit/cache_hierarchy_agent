@@ -1,0 +1,3 @@
+The change helped overall (avg fitness 1.0236→1.0283). Biggest gains: cactusADM (1.071→1.107) and mcf_s (0.997→1.008), consistent with the hypothesis that protecting reused blocks reduces harmful back-invalidations. Slight regression on roms_s (1.083→1.076), likely because evicting never-reused blocks there removes useful prefetched/one-time-use data that was actually fine to evict, hurting hit rate. wrf/lbm/milc essentially unchanged, suggesting reused-tie-breaking rarely triggers there since RRPV ties aren't dominated by reuse status.
+
+Suggestion: make the tie-break adaptive per-set or per-application (e.g., via set-dueling) so roms_s-like traces can fall back to plain RRIP victim selection, avoiding the regression while keeping gains elsewhere.

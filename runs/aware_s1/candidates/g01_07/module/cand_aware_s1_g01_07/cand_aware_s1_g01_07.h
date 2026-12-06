@@ -1,41 +1,48 @@
 #ifndef CAND_AWARE_S1_G01_07_H
 #define CAND_AWARE_S1_G01_07_H
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
+#include "access_type.h"
 #include "cache.h"
-#include "modules.h"
 #include "hierarchy_view.h"
+#include "modules.h"
+#include "msl/fwcounter.h"
 
 class cand_aware_s1_g01_07 : public champsim::modules::replacement
 {
-  static constexpr uint8_t RRPV_MAX = 3;
-  static constexpr uint8_t RRPV_INSERT_DEMAND = 2; // RRPV_MAX - 1
-  static constexpr uint8_t RRPV_INSERT_PREFETCH = 3; // RRPV_MAX
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SIG_BITS = 5;
+  static constexpr std::size_t SHCT_SIZE = std::size_t{1} << SIG_BITS; // 32 entries
+  static constexpr std::size_t SIG_MASK = SHCT_SIZE - 1;
 
-  const long NUM_SET;
-  const long NUM_WAY;
-
-  std::vector<uint8_t> rrpv; // NUM_SET * NUM_WAY, values 0..3
+  long NUM_SET;
+  long NUM_WAY;
 
   champsim::hierarchy_view view;
 
-  std::size_t idx(long set, long way) const
-  {
-    return static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
-  }
+  std::vector<uint8_t> rrpv_values; // logically 2 bits/entry
+  std::vector<uint8_t> sig_table;   // logically 5 bits/entry
 
-public:
+  std::vector<std::array<champsim::msl::fwcounter<3>, SHCT_SIZE>> SHCT;
+
   explicit cand_aware_s1_g01_07(CACHE* cache);
 
-  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
-                    champsim::address ip, champsim::address full_addr, access_type type);
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
   void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
-                                 champsim::address victim_addr, access_type type, uint8_t hit);
+                                champsim::address victim_addr, access_type type, uint8_t hit);
   void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
-                               champsim::address victim_addr, access_type type);
-  void replacement_final_stats();
+                              champsim::address victim_addr, access_type type);
+
+private:
+  int get_rrpv(long set, long way) const;
+  void set_rrpv(long set, long way, int value);
+  std::size_t signature_of(champsim::address ip) const;
+  void train_shct(uint32_t cpu, long set, long way, bool reused);
 };
 
-#endif // CAND_AWARE_S1_G01_07_H
+#endif

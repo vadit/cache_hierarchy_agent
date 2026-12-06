@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_lru, fitness 1.0000. Idea: The repository lru policy (baseline bl07_incl_l2lru512k_llclru).\nNew: g01_05, fitness 0.9058. Idea: Replace plain LRU with a SHiP-lite SRRIP: a PC-signature table predicts whether a newly-fetched block will be reused, giving it a near (RRPV=0) or distant (RRPV=3) insertion, with the table trained at eviction time from the actual outcome. Crucially, victim selection in find_victim is reused-aware: it first tries to evict a max-RRPV block whose hardware `reused` bit is false (i.e. never got an LLC demand hit), only falling back to a reused block if none exists, and aging all RRPVs when no max-RRPV victim is found. This directly targets the inclusive-LLC pathology where blocks that keep hitting in L1/L2 (and hence show no further LLC hits after the first) look dead to the LLC but are actually highly valuable \u2014 protecting them cuts back-invalidations that stall the L2/L1, especially helping mcf, omnetpp and milc where the baseline already shows nonzero back-invalidation rates.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.000 | 0.921 | 1.29 | 1.36 |\n| 654.roms_s-1613B | 1.000 | 1.073 | 2.27 | 2.95 |\n| 436.cactusADM-1804B | 1.000 | 0.874 | 5.91 | 12.21 |\n| 481.wrf-1281B | 1.000 | 0.889 | 8.86 | 12.88 |\n| 471.omnetpp-188B | 1.000 | 0.819 | 22.40 | 31.93 |\n| 433.milc-337B | 1.000 | 1.003 | 18.48 | 25.76 |\n| 470.lbm-1274B | 1.000 | 0.777 | 39.02 | 56.73 |\n| 605.mcf_s-1644B | 1.000 | 0.925 | 80.16 | 129.27 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

@@ -1,0 +1,12 @@
+g++ @global.options @absolute.options -MM -MT .csconfig/67594d0cd9afc686_main.d -MT .csconfig/67594d0cd9afc686_main.o -I.csconfig -DCHAMPSIM_BUILD=0x67594d0cd9afc686 -MF .csconfig/67594d0cd9afc686_main.d src/main.cc
+g++ @global.options @absolute.options -MM -MT .csconfig/generated_environment.d -MT .csconfig/generated_environment.o -I.csconfig -MF .csconfig/generated_environment.d src/generated_environment.cc
+g++ @global.options @absolute.options -MM -MT .csconfig/TEST_main.d -MT .csconfig/TEST_main.o -I.csconfig -DCHAMPSIM_BUILD=0xTEST -MF .csconfig/TEST_main.d src/main.cc
+g++ @global.options @absolute.options -I.csconfig  -c -o .csconfig/generated_environment.o src/generated_environment.cc
+g++ @global.options @absolute.options -I.csconfig -DCHAMPSIM_BUILD=0x67594d0cd9afc686  -c -o .csconfig/67594d0cd9afc686_main.o src/main.cc
+g++ @global.options @absolute.options @module.options -I.csconfig  -c -o .csconfig/modules/externUPdir/runs/unaware_s1/candidates/g06_00/module/cand_unaware_s1_g06_00/cand_unaware_s1_g06_00.o ../runs/unaware_s1/candidates/g06_00/module/cand_unaware_s1_g06_00/cand_unaware_s1_g06_00.cc
+../runs/unaware_s1/candidates/g06_00/module/cand_unaware_s1_g06_00/cand_unaware_s1_g06_00.cc: In member function ‘void cand_unaware_s1_g06_00::replacement_cache_fill(uint32_t, long int, long int, champsim::address, champsim::address, champsim::address, access_type)’:
+../runs/unaware_s1/candidates/g06_00/module/cand_unaware_s1_g06_00/cand_unaware_s1_g06_00.cc:96:18: error: invalid ‘static_cast’ from type ‘std::array<champsim::msl::base_fwcounter<long long int, 7, 0>, 16384>::value_type’ {aka ‘champsim::msl::base_fwcounter<long long int, 7, 0>’} to type ‘uint32_t’ {aka ‘unsigned int’}
+   96 |   uint32_t ctr = static_cast<uint32_t>(SHCT[triggering_cpu][SHCT_idx]);
+      |                  ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+make: *** [Makefile:257: .csconfig/modules/externUPdir/runs/unaware_s1/candidates/g06_00/module/cand_unaware_s1_g06_00/cand_unaware_s1_g06_00.o] Error 1
+make: *** Waiting for unfinished jobs....

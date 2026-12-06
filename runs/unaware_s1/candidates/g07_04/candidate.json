@@ -1,0 +1,127 @@
+{
+ "id": "g07_04",
+ "generation": 7,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "g03_02"
+ ],
+ "repairs": 1,
+ "response_text": "IDEA: Keep the SHiP-plus-hot-bit idea (predict dead/live via SHCT, give \"hot\" blocks one extra life before eviction in RRIP ties) but shrink the storage: replace the large per-set sampler table and global per-core SHCT array with a single small direct-mapped sampler (1024 32-bit entries) and a compact shared 2048-entry/3-bit SHCT, keeping per-block state to just a 2-bit RRPV and a 1-bit hot flag. This preserves the three-tier eviction order (dead > predicted-live-unconfirmed > confirmed-reused) while fitting comfortably inside the 32 KiB budget.\n\nL2_POLICY: lru\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Hot bit per block\", \"entries\": 32768, \"bits_per_entry\": 1, \"reads_per_access\": 1, \"writes_per_access\": 0.3},\n  {\"name\": \"SHiP sampler table\", \"entries\": 1024, \"bits_per_entry\": 32, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT table\", \"entries\": 2048, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 0.5}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 2048;\n  static constexpr unsigned SHCT_MAX = 7;        // 3-bit saturating counter\n  static constexpr unsigned HOT_THRESHOLD = 2;    // SHCT value below this => predicted \"hot\"/live signature\n  static constexpr std::size_t SAMPLER_SIZE = 1024;\n\n  struct CANDIDATE_POLICY_sampler_entry {\n    bool valid = false;\n    bool used = false;\n    uint16_t tag = 0;        // partial address tag for matching\n    uint16_t shct_idx = 0;   // SHCT index used when this entry was installed\n  };\n\n  long NUM_SET;\n  long NUM_WAY;\n\n  std::vector<uint8_t> rrpv_values; // logically 2 bits each\n  std::vector<uint8_t> hot_bit;     // logically 1 bit each\n  std::array<uint8_t, SHCT_SIZE> SHCT{}; // saturating counters, logically 3 bits each\n  std::array<CANDIDATE_POLICY_sampler_entry, SAMPLER_SIZE> sampler{};\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\nprivate:\n  int get_rrpv(long set, long way) const;\n  void set_rrpv(long set, long way, int value);\n  bool get_hot(long set, long way) const;\n  void set_hot(long set, long way, bool value);\n\n  static std::size_t sampler_index(champsim::address full_addr);\n  static uint16_t sampler_tag(champsim::address full_addr);\n  static std::size_t shct_index(champsim::address ip);\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(maxRRPV)),\n      hot_bit(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(0))\n{\n}\n\nint CANDIDATE_POLICY::get_rrpv(long set, long way) const\n{\n  return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way));\n}\n\nvoid CANDIDATE_POLICY::set_rrpv(long set, long way, int value)\n{\n  rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)) = static_cast<uint8_t>(value);\n}\n\nbool CANDIDATE_POLICY::get_hot(long set, long way) const\n{\n  return hot_bit.at(static_cast<std::size_t>(set * NUM_WAY + way)) != 0;\n}\n\nvoid CANDIDATE_POLICY::set_hot(long set, long way, bool value)\n{\n  hot_bit.at(static_cast<std::size_t>(set * NUM_WAY + way)) = static_cast<uint8_t>(value ? 1 : 0);\n}\n\nstd::size_t CANDIDATE_POLICY::sampler_index(champsim::address full_addr)\n{\n  uint64_t a = full_addr.to<uint64_t>();\n  uint64_t h = a ^ (a >> 16);\n  return static_cast<std::size_t>(h % SAMPLER_SIZE);\n}\n\nuint16_t CANDIDATE_POLICY::sampler_tag(champsim::address full_addr)\n{\n  uint64_t a = full_addr.to<uint64_t>();\n  return static_cast<uint16_t>((a >> 6) & 0xFFFFu);\n}\n\nstd::size_t CANDIDATE_POLICY::shct_index(champsim::address ip)\n{\n  uint64_t p = ip.to<uint64_t>();\n  uint64_t h = p ^ (p >> 7) ^ (p >> 13);\n  return static_cast<std::size_t>(h % SHCT_SIZE);\n}\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                                   champsim::address full_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)instr_id;\n  (void)ip;\n  (void)full_addr;\n  (void)type;\n\n  // SRRIP aging: bring the current max RRPV in this set up to maxRRPV,\n  // preserving relative order of all other ways.\n  int cur_max = 0;\n  for (long way = 0; way < NUM_WAY; ++way)\n    cur_max = std::max(cur_max, get_rrpv(set, way));\n\n  int rrpv_update = maxRRPV - cur_max;\n  if (rrpv_update != 0) {\n    for (long way = 0; way < NUM_WAY; ++way)\n      set_rrpv(set, way, get_rrpv(set, way) + rrpv_update);\n  }\n\n  // Victim selection among ways at maxRRPV, in three tiers:\n  //  1) not reused & not hot  -> weak signature, no reuse evidence: true dead, evict first\n  //  2) not reused & hot      -> strong live prediction but unconfirmed: give one more chance\n  //  3) reused                -> confirmed live: evict only as last resort\n  long fallback = -1;\n  long tier2 = -1;\n\n  for (long way = 0; way < NUM_WAY; ++way) {\n    if (get_rrpv(set, way) == maxRRPV) {\n      if (fallback < 0)\n        fallback = way;\n\n      bool is_reused = current_set[way].reused;\n      bool is_hot = get_hot(set, way);\n\n      if (!is_reused && !is_hot)\n        return way; // tier 1: best candidate, return immediately\n      if (!is_reused && is_hot && tier2 < 0)\n        tier2 = way; // tier 2: remember but keep looking for tier 1\n    }\n  }\n\n  if (tier2 >= 0)\n    return tier2;\n\n  assert(fallback >= 0);\n  return fallback;\n}\n\n// called on every cache hit and on every miss lookup (way == NUM_WAY on miss; use only for training)\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                 champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  (void)triggering_cpu;\n  (void)ip;\n  (void)victim_addr;\n  (void)type;\n\n  if (hit) {\n    // reward the sampler entry (if any) tracking this address: reuse observed\n    auto idx = sampler_index(full_addr);\n    auto tag = sampler_tag(full_addr);\n    auto& entry = sampler[idx];\n    if (entry.valid && entry.tag == tag) {\n      entry.used = true;\n      if (SHCT[entry.shct_idx] > 0)\n        SHCT[entry.shct_idx] -= 1;\n    }\n\n    set_rrpv(set, way, 0);\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                              champsim::address victim_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)victim_addr;\n\n  // handle writeback fills (no PC information, no training)\n  if (access_type{type} == access_type::WRITE) {\n    set_rrpv(set, way, maxRRPV - 1);\n    set_hot(set, way, false);\n    return;\n  }\n\n  auto sidx = shct_index(ip);\n\n  // train SHCT from sampler eviction before installing the new entry\n  auto s_idx = sampler_index(full_addr);\n  auto tag = sampler_tag(full_addr);\n  auto& entry = sampler[s_idx];\n  if (entry.valid && entry.tag != tag && !entry.used) {\n    // the previous sampled fill at this slot was never reused: penalize its signature\n    if (SHCT[entry.shct_idx] < SHCT_MAX)\n      SHCT[entry.shct_idx] += 1;\n  }\n\n  entry.valid = true;\n  entry.used = false;\n  entry.tag = tag;\n  entry.shct_idx = static_cast<uint16_t>(sidx);\n\n  // SHiP-based insertion\n  unsigned shct_val = SHCT[sidx];\n  int insert_rrpv = (shct_val >= SHCT_MAX) ? maxRRPV : (maxRRPV - 1);\n  set_rrpv(set, way, insert_rrpv);\n  set_hot(set, way, shct_val < HOT_THRESHOLD);\n}\n```",
+ "idea": "Keep the SHiP-plus-hot-bit idea (predict dead/live via SHCT, give \"hot\" blocks one extra life before eviction in RRIP ties) but shrink the storage: replace the large per-set sampler table and global per-core SHCT array with a single small direct-mapped sampler (1024 32-bit entries) and a compact shared 2048-entry/3-bit SHCT, keeping per-block state to just a 2-bit RRPV and a 1-bit hot flag. This preserves the three-tier eviction order (dead > predicted-live-unconfirmed > confirmed-reused) while fitting comfortably inside the 32 KiB budget.",
+ "l2_policy": "lru",
+ "storage_bits": 137216,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Hot bit per block",
+   "entries": 32768,
+   "bits_per_entry": 1,
+   "bits": 32768,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.3
+  },
+  {
+   "name": "SHiP sampler table",
+   "entries": 1024,
+   "bits_per_entry": 32,
+   "bits": 32768,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT table",
+   "entries": 2048,
+   "bits_per_entry": 3,
+   "bits": 6144,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.5
+  }
+ ],
+ "header": "#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 2048;\n  static constexpr unsigned SHCT_MAX = 7;        // 3-bit saturating counter\n  static constexpr unsigned HOT_THRESHOLD = 2;    // SHCT value below this => predicted \"hot\"/live signature\n  static constexpr std::size_t SAMPLER_SIZE = 1024;\n\n  struct CANDIDATE_POLICY_sampler_entry {\n    bool valid = false;\n    bool used = false;\n    uint16_t tag = 0;        // partial address tag for matching\n    uint16_t shct_idx = 0;   // SHCT index used when this entry was installed\n  };\n\n  long NUM_SET;\n  long NUM_WAY;\n\n  std::vector<uint8_t> rrpv_values; // logically 2 bits each\n  std::vector<uint8_t> hot_bit;     // logically 1 bit each\n  std::array<uint8_t, SHCT_SIZE> SHCT{}; // saturating counters, logically 3 bits each\n  std::array<CANDIDATE_POLICY_sampler_entry, SAMPLER_SIZE> sampler{};\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\nprivate:\n  int get_rrpv(long set, long way) const;\n  void set_rrpv(long set, long way, int value);\n  bool get_hot(long set, long way) const;\n  void set_hot(long set, long way, bool value);\n\n  static std::size_t sampler_index(champsim::address full_addr);\n  static uint16_t sampler_tag(champsim::address full_addr);\n  static std::size_t shct_index(champsim::address ip);\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(maxRRPV)),\n      hot_bit(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(0))\n{\n}\n\nint CANDIDATE_POLICY::get_rrpv(long set, long way) const\n{\n  return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way));\n}\n\nvoid CANDIDATE_POLICY::set_rrpv(long set, long way, int value)\n{\n  rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)) = static_cast<uint8_t>(value);\n}\n\nbool CANDIDATE_POLICY::get_hot(long set, long way) const\n{\n  return hot_bit.at(static_cast<std::size_t>(set * NUM_WAY + way)) != 0;\n}\n\nvoid CANDIDATE_POLICY::set_hot(long set, long way, bool value)\n{\n  hot_bit.at(static_cast<std::size_t>(set * NUM_WAY + way)) = static_cast<uint8_t>(value ? 1 : 0);\n}\n\nstd::size_t CANDIDATE_POLICY::sampler_index(champsim::address full_addr)\n{\n  uint64_t a = full_addr.to<uint64_t>();\n  uint64_t h = a ^ (a >> 16);\n  return static_cast<std::size_t>(h % SAMPLER_SIZE);\n}\n\nuint16_t CANDIDATE_POLICY::sampler_tag(champsim::address full_addr)\n{\n  uint64_t a = full_addr.to<uint64_t>();\n  return static_cast<uint16_t>((a >> 6) & 0xFFFFu);\n}\n\nstd::size_t CANDIDATE_POLICY::shct_index(champsim::address ip)\n{\n  uint64_t p = ip.to<uint64_t>();\n  uint64_t h = p ^ (p >> 7) ^ (p >> 13);\n  return static_cast<std::size_t>(h % SHCT_SIZE);\n}\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                                   champsim::address full_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)instr_id;\n  (void)ip;\n  (void)full_addr;\n  (void)type;\n\n  // SRRIP aging: bring the current max RRPV in this set up to maxRRPV,\n  // preserving relative order of all other ways.\n  int cur_max = 0;\n  for (long way = 0; way < NUM_WAY; ++way)\n    cur_max = std::max(cur_max, get_rrpv(set, way));\n\n  int rrpv_update = maxRRPV - cur_max;\n  if (rrpv_update != 0) {\n    for (long way = 0; way < NUM_WAY; ++way)\n      set_rrpv(set, way, get_rrpv(set, way) + rrpv_update);\n  }\n\n  // Victim selection among ways at maxRRPV, in three tiers:\n  //  1) not reused & not hot  -> weak signature, no reuse evidence: true dead, evict first\n  //  2) not reused & hot      -> strong live prediction but unconfirmed: give one more chance\n  //  3) reused                -> confirmed live: evict only as last resort\n  long fallback = -1;\n  long tier2 = -1;\n\n  for (long way = 0; way < NUM_WAY; ++way) {\n    if (get_rrpv(set, way) == maxRRPV) {\n      if (fallback < 0)\n        fallback = way;\n\n      bool is_reused = current_set[way].reused;\n      bool is_hot = get_hot(set, way);\n\n      if (!is_reused && !is_hot)\n        return way; // tier 1: best candidate, return immediately\n      if (!is_reused && is_hot && tier2 < 0)\n        tier2 = way; // tier 2: remember but keep looking for tier 1\n    }\n  }\n\n  if (tier2 >= 0)\n    return tier2;\n\n  assert(fallback >= 0);\n  return fallback;\n}\n\n// called on every cache hit and on every miss lookup (way == NUM_WAY on miss; use only for training)\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                 champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  (void)triggering_cpu;\n  (void)ip;\n  (void)victim_addr;\n  (void)type;\n\n  if (hit) {\n    // reward the sampler entry (if any) tracking this address: reuse observed\n    auto idx = sampler_index(full_addr);\n    auto tag = sampler_tag(full_addr);\n    auto& entry = sampler[idx];\n    if (entry.valid && entry.tag == tag) {\n      entry.used = true;\n      if (SHCT[entry.shct_idx] > 0)\n        SHCT[entry.shct_idx] -= 1;\n    }\n\n    set_rrpv(set, way, 0);\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                              champsim::address victim_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)victim_addr;\n\n  // handle writeback fills (no PC information, no training)\n  if (access_type{type} == access_type::WRITE) {\n    set_rrpv(set, way, maxRRPV - 1);\n    set_hot(set, way, false);\n    return;\n  }\n\n  auto sidx = shct_index(ip);\n\n  // train SHCT from sampler eviction before installing the new entry\n  auto s_idx = sampler_index(full_addr);\n  auto tag = sampler_tag(full_addr);\n  auto& entry = sampler[s_idx];\n  if (entry.valid && entry.tag != tag && !entry.used) {\n    // the previous sampled fill at this slot was never reused: penalize its signature\n    if (SHCT[entry.shct_idx] < SHCT_MAX)\n      SHCT[entry.shct_idx] += 1;\n  }\n\n  entry.valid = true;\n  entry.used = false;\n  entry.tag = tag;\n  entry.shct_idx = static_cast<uint16_t>(sidx);\n\n  // SHiP-based insertion\n  unsigned shct_val = SHCT[sidx];\n  int insert_rrpv = (shct_val >= SHCT_MAX) ? maxRRPV : (maxRRPV - 1);\n  set_rrpv(set, way, insert_rrpv);\n  set_hot(set, way, shct_val < HOT_THRESHOLD);\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g07_04/bin/cand_unaware_s1_g07_04",
+ "build_errors": "",
+ "score": {
+  "fitness": 0.9192082678650033,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "470.lbm-1274B",
+  "worst_speedup": 0.7774865424582896,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 0.9456638220849227,
+    "ipc": 1.9326092400597887,
+    "llc_demand_mpki": 1.1947599880524,
+    "l2_demand_mpki": 1.9250899807491002,
+    "llc_back_inval_pki": 1.1558499884415,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0720605024143923,
+    "ipc": 0.9684861483576087,
+    "llc_demand_mpki": 2.25838,
+    "l2_demand_mpki": 2.81072,
+    "llc_back_inval_pki": 2.90599,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 0.9060705861065378,
+    "ipc": 0.8259866023816712,
+    "llc_demand_mpki": 5.69287,
+    "l2_demand_mpki": 6.65461,
+    "llc_back_inval_pki": 11.05037,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9193953953066185,
+    "ipc": 0.7082017072604222,
+    "llc_demand_mpki": 8.328199916718,
+    "l2_demand_mpki": 8.329689916703101,
+    "llc_back_inval_pki": 11.688199883118001,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 0.8364494015433528,
+    "ipc": 0.2671301039166557,
+    "llc_demand_mpki": 21.45744,
+    "l2_demand_mpki": 23.189,
+    "llc_back_inval_pki": 30.03447,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.0034113904453807,
+    "ipc": 0.5545995522529251,
+    "llc_demand_mpki": 18.46967,
+    "l2_demand_mpki": 18.5541,
+    "llc_back_inval_pki": 25.7486,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.7774865424582896,
+    "ipc": 0.47814739043153553,
+    "llc_demand_mpki": 38.92442922151142,
+    "l2_demand_mpki": 38.92444922151102,
+    "llc_back_inval_pki": 56.486108870277825,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 0.9248671773131305,
+    "ipc": 0.14353453067192995,
+    "llc_demand_mpki": 79.95123680195053,
+    "l2_demand_mpki": 80.59421677623133,
+    "llc_back_inval_pki": 130.56882477724702,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The change hurt overall (0.9192 vs 1.0283). Every trace regressed or stayed flat; worst hits were lbm, omnetpp, cactusADM, mcf, wrf\u2014exactly the high-MPKI/high-back-invalidation traces, indicating the shrunken 1024-entry sampler and 2048-entry/3-bit SHCT cause severe signature aliasing, degrading dead-block prediction accuracy and triggering extra back-invalidations. The \"hot bit\" extra-life mechanism likely keeps noisy-predicted-live blocks around too long under heavier aliasing, increasing effective working-set pressure. Suggestion: increase sampler/SHCT size (or use set-dueling to size them per-workload) rather than shrinking both simultaneously, preserving signature resolution while still saving storage elsewhere (e.g., narrower RRPV)."
+}

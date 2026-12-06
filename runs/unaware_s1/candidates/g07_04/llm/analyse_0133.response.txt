@@ -1,0 +1,3 @@
+The change hurt overall (0.9192 vs 1.0283). Every trace regressed or stayed flat; worst hits were lbm, omnetpp, cactusADM, mcf, wrf—exactly the high-MPKI/high-back-invalidation traces, indicating the shrunken 1024-entry sampler and 2048-entry/3-bit SHCT cause severe signature aliasing, degrading dead-block prediction accuracy and triggering extra back-invalidations. The "hot bit" extra-life mechanism likely keeps noisy-predicted-live blocks around too long under heavier aliasing, increasing effective working-set pressure.
+
+Suggestion: increase sampler/SHCT size (or use set-dueling to size them per-workload) rather than shrinking both simultaneously, preserving signature resolution while still saving storage elsewhere (e.g., narrower RRPV).

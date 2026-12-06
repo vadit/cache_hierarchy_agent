@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_srrip, fitness 0.9019. Idea: The repository srrip policy (baseline bl08_incl_l2lru512k_llcsrrip).\nNew: g01_04, fitness 0.9120. Idea: Replace plain SRRIP insertion/aging with a lightweight SHiP-style dead-block predictor. Each block records a 5-bit PC signature at fill time; a small 32-entry, 2-bit saturating-counter table (SHCT) is trained at eviction time using the hardware-provided `reused` bit (which reflects LLC-level reuse even though L1/L2 hits are invisible), incrementing the signature's counter if the evicted block was reused in the LLC and decrementing otherwise. New fills are inserted at RRPV = MAX_RRPV \u2212 SHCT[sig], so PCs that historically produce LLC-reused blocks get near-immediate (low RRPV) insertion while PCs that historically produce dead-on-arrival blocks (streaming/scan patterns like lbm, mcf, omnetpp) are inserted far from MRU and evicted quickly, freeing capacity for blocks that will actually be reused. This targets exactly the traces where plain SRRIP loses most (470.lbm, 471.omnetpp, 605.mcf_s, 436.cactusADM) by giving the replacement decision a PC-based reuse signal instead of uniform distant insertion.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 0.926 | 0.945 | 1.20 | 1.15 |\n| 654.roms_s-1613B | 1.071 | 1.066 | 2.29 | 2.72 |\n| 436.cactusADM-1804B | 0.870 | 0.886 | 5.44 | 11.08 |\n| 481.wrf-1281B | 0.889 | 0.901 | 8.65 | 12.46 |\n| 471.omnetpp-188B | 0.798 | 0.820 | 21.85 | 31.34 |\n| 433.milc-337B | 1.003 | 1.006 | 18.41 | 25.57 |\n| 470.lbm-1274B | 0.773 | 0.777 | 38.93 | 56.49 |\n| 605.mcf_s-1644B | 0.922 | 0.928 | 80.05 | 129.47 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

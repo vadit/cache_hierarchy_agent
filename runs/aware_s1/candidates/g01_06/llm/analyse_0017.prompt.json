@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_lru, fitness 1.0000. Idea: The repository lru policy (baseline bl07_incl_l2lru512k_llclru).\nNew: g01_06, fitness 1.0063. Idea: Keep SRRIP aging but add SHiP-style PC-signature reuse prediction (a small per-block signature + saturating counter table) to set the insertion RRPV, so streaming/no-reuse PCs (lbm, mcf, milc) are inserted near-LRU while high-reuse PCs are inserted near-MRU. Crucially, before actually evicting a max-RRPV candidate, we spend a single upper-level query to check if that block is still resident in L1/L2 (the inclusive-hierarchy blind-spot the LRU parent suffers less from); if so we give it one reprieve instead of silently back-invalidating a still-hot upper-level line, protecting IPC on traces with heavy L1/L2 reuse that the LLC alone can't see.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.000 | 1.019 | 0.99 | 0.07 |\n| 654.roms_s-1613B | 1.000 | 1.006 | 2.76 | 0.10 |\n| 436.cactusADM-1804B | 1.000 | 1.030 | 4.77 | 0.16 |\n| 481.wrf-1281B | 1.000 | 0.996 | 7.33 | 0.38 |\n| 471.omnetpp-188B | 1.000 | 1.004 | 16.80 | 0.83 |\n| 433.milc-337B | 1.000 | 0.995 | 18.55 | 1.30 |\n| 470.lbm-1274B | 1.000 | 0.995 | 28.44 | 4.88 |\n| 605.mcf_s-1644B | 1.000 | 1.007 | 73.78 | 16.83 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

@@ -1,0 +1,151 @@
+{
+ "id": "g08_04",
+ "generation": 8,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "g05_06"
+ ],
+ "repairs": 0,
+ "response_text": "IDEA: The parent's AND-gated protection (reused && hot_bit) makes most genuinely-reused-but-SHiP-mispredicted blocks (roms, milc, cactusADM) lose all protection, while OR-gating would over-protect SHiP-false-positives. Instead, use a three-tier scheme: full indefinite protection (tier 2) only when both reused and hot_bit agree; a bounded \"grace\" protection (tier 1, consuming a small per-block 2-bit counter each time it skips aging) when only one of reused/hot_bit is true; and no protection (tier 0) otherwise. Grace is renewed to max on every demand hit, so blocks with ongoing reuse keep earning protection, but a block whose signal is only speculative (one-sided agreement) can't camp forever once reuse stops, fixing the mcf/omnetpp tension without starving roms/milc/cactusADM.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"hot_bit per block (SHiP-predicted-live at fill)\", \"entries\": 32768, \"bits_per_entry\": 1, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"grace counter per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"stall counter per set\", \"entries\": 2048, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT table\", \"entries\": 16384, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHiP sampler entries\", \"entries\": 1024, \"bits_per_entry\": 32, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"sampler round-robin pointer\", \"entries\": 64, \"bits_per_entry\": 4, \"reads_per_access\": 1, \"writes_per_access\": 1}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"access_type.h\"\n#include \"address.h\"\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/fwcounter.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  // Compact SHIP-lite sampler entry: partial address tag + the SHCT index\n  // that was live when this entry was created (so later we can train the\n  // correct SHCT counter without storing a full IP).\n  struct SampleEntry {\n    bool valid = false;\n    bool used = false;\n    uint16_t tag = 0;\n    uint16_t shct_idx = 0;\n  };\n\n  static constexpr int maxRRPV = 3;\n  static constexpr unsigned SHCT_MAX = 7;\n  static constexpr unsigned SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr uint8_t STALL_MAX = 3;   // 2-bit saturating per-set counter cap\n  static constexpr uint8_t GRACE_MAX = 2;   // 2-bit per-block grace budget\n  static constexpr long SAMPLE_RATE = 32;   // sample 1 of every 32 sets\n\n  long NUM_SET;\n  long NUM_WAY;\n  uint32_t offset_bits;\n  long num_sample_groups;\n\n  std::vector<uint8_t> rrpv_values;   // NUM_SET*NUM_WAY, 2-bit SRRIP RRPV\n  std::vector<uint8_t> hot_bit;       // NUM_SET*NUM_WAY, 1-bit \"SHiP predicted live at fill\"\n  std::vector<uint8_t> grace_counter; // NUM_SET*NUM_WAY, 2-bit bounded protection budget\n  std::vector<uint8_t> stall_counter; // NUM_SET, 2-bit forced-full-age budget\n\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT; // per-cpu\n\n  std::vector<SampleEntry> sampler; // num_sample_groups*NUM_WAY*NUM_CPUS\n  std::vector<uint8_t> rr_ptr;      // num_sample_groups*NUM_CPUS round-robin insertion pointer\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                champsim::address victim_addr, access_type type, uint8_t hit);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                              champsim::address victim_addr, access_type type);\n\nprivate:\n  uint8_t& rrpv_at(long set, long way) { return rrpv_values[static_cast<std::size_t>(set * NUM_WAY + way)]; }\n  uint8_t& hot_at(long set, long way) { return hot_bit[static_cast<std::size_t>(set * NUM_WAY + way)]; }\n  uint8_t& grace_at(long set, long way) { return grace_counter[static_cast<std::size_t>(set * NUM_WAY + way)]; }\n\n  // Tier 2: strong, indefinite protection (until forced full age).\n  // Tier 1: bounded protection, consumes grace budget each time it is used to skip aging.\n  // Tier 0: no protection.\n  int tier_of(long set, long way, bool reused)\n  {\n    bool hot = hot_at(set, way) != 0;\n    if (reused && hot)\n      return 2;\n    if (reused != hot) // XOR: exactly one of the two signals is true\n      return (grace_at(set, way) > 0) ? 1 : 0;\n    return 0;\n  }\n\n  uint32_t shct_index(champsim::address ip) const\n  {\n    return static_cast<uint32_t>(ip.to<uint64_t>() >> 2) % SHCT_PRIME;\n  }\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <iterator>\n\n#include \"champsim.h\"\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), offset_bits(static_cast<uint32_t>(cache->OFFSET_BITS)),\n      num_sample_groups(std::max<long>(1, NUM_SET / SAMPLE_RATE)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(maxRRPV)),\n      hot_bit(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),\n      grace_counter(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),\n      stall_counter(static_cast<std::size_t>(NUM_SET), 0),\n      sampler(static_cast<std::size_t>(num_sample_groups * NUM_WAY * NUM_CPUS)),\n      rr_ptr(static_cast<std::size_t>(num_sample_groups * NUM_CPUS), 0)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\n// find replacement victim\n//\n// Three protection tiers based on the agreement between dynamic LLC reuse\n// (`reused`) and the SHiP prediction made at fill time (`hot_bit`):\n//   tier 2 (strong, indefinite): both signals agree the block is live.\n//   tier 1 (bounded): only one signal is true; protection is allowed but\n//            consumes a small per-block grace budget each time it is used\n//            to skip aging. Once exhausted, the block becomes evictable\n//            like any unprotected block until it is refilled or hit again\n//            (a hit renews the grace budget).\n//   tier 0 (none): neither signal indicates liveness.\n//\n// Eviction prefers tier-0 candidates at RRPV==maxRRPV; if none exist we\n// must still return a way (no bypass allowed), so we fall back to the\n// first candidate at maxRRPV regardless of tier. Aging skips tier>=1 ways\n// (consuming grace for tier 1), bounded by a per-set stall counter that\n// forces a full age (including protected ways) periodically to guarantee\n// progress.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                                   champsim::address full_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)instr_id;\n  (void)ip;\n  (void)full_addr;\n  (void)type;\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (rrpv_at(set, w) == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        int tier = tier_of(set, w, current_set[w].reused);\n        if (tier == 0) {\n          victim = w;\n          break;\n        }\n      }\n    }\n\n    if (victim != -1)\n      return victim;\n    if (any_at_max != -1)\n      return any_at_max;\n\n    // No way has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max<int>(cur_max, rrpv_at(set, w));\n    int delta = maxRRPV - cur_max;\n    if (delta <= 0)\n      delta = 1;\n\n    bool force_full_age = (stall_counter[static_cast<std::size_t>(set)] >= STALL_MAX);\n    bool progressed = false;\n\n    if (!force_full_age) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        int tier = tier_of(set, w, current_set[w].reused);\n        if (tier == 0) {\n          rrpv_at(set, w) = static_cast<uint8_t>(rrpv_at(set, w) + delta);\n          progressed = true;\n        } else if (tier == 1) {\n          if (grace_at(set, w) > 0)\n            --grace_at(set, w);\n        }\n        // tier == 2: untouched, no decrement.\n      }\n    }\n\n    if (force_full_age || !progressed) {\n      for (long w = 0; w < NUM_WAY; ++w)\n        rrpv_at(set, w) = static_cast<uint8_t>(rrpv_at(set, w) + delta);\n      stall_counter[static_cast<std::size_t>(set)] = 0;\n    } else {\n      if (stall_counter[static_cast<std::size_t>(set)] < STALL_MAX)\n        ++stall_counter[static_cast<std::size_t>(set)];\n    }\n  }\n\n  // Safety net: should not be reached given the logic above.\n  return 0;\n}\n\n// called on every LLC lookup (hit or miss)\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  (void)victim_addr;\n  (void)type;\n\n  // SHIP-lite sampler training on a subset of sets, using compact tags and\n  // a round-robin replacement policy for sampler entries (no timestamps\n  // needed).\n  if (set % SAMPLE_RATE == 0) {\n    long sample_idx = (set / SAMPLE_RATE) + num_sample_groups * static_cast<long>(triggering_cpu);\n    auto base = static_cast<std::size_t>(sample_idx * NUM_WAY);\n\n    uint16_t cur_tag = static_cast<uint16_t>((full_addr.to<uint64_t>() >> offset_bits) & 0xFFFFu);\n\n    long match_way = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      const auto& e = sampler[base + static_cast<std::size_t>(w)];\n      if (e.valid && e.tag == cur_tag) {\n        match_way = w;\n        break;\n      }\n    }\n\n    if (match_way != -1) {\n      auto& e = sampler[base + static_cast<std::size_t>(match_way)];\n      SHCT[triggering_cpu][e.shct_idx] -= 1;\n      e.used = true;\n    } else {\n      auto& rr = rr_ptr[static_cast<std::size_t>(sample_idx)];\n      auto& e = sampler[base + static_cast<std::size_t>(rr)];\n\n      if (e.valid && !e.used)\n        SHCT[triggering_cpu][e.shct_idx] += 1;\n\n      e.valid = true;\n      e.used = false;\n      e.tag = cur_tag;\n      e.shct_idx = static_cast<uint16_t>(shct_index(ip));\n\n      rr = static_cast<uint8_t>((rr + 1) % NUM_WAY);\n    }\n  }\n\n  if (hit) {\n    rrpv_at(set, way) = 0;\n    // A demonstrated demand hit renews the block's grace budget, letting\n    // blocks with ongoing reuse keep earning bounded protection even if\n    // their SHiP prediction disagrees with observed reuse.\n    grace_at(set, way) = GRACE_MAX;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                              champsim::address victim_addr, access_type type)\n{\n  (void)full_addr;\n  (void)victim_addr;\n\n  if (access_type{type} == access_type::WRITE) {\n    // Writebacks get default near insertion, no extended protection.\n    rrpv_at(set, way) = static_cast<uint8_t>(maxRRPV - 1);\n    hot_at(set, way) = 0;\n    grace_at(set, way) = 0;\n    return;\n  }\n\n  uint32_t idx = shct_index(ip);\n  bool predicted_live = !SHCT[triggering_cpu][idx].is_max();\n\n  rrpv_at(set, way) = predicted_live ? static_cast<uint8_t>(maxRRPV - 1) : static_cast<uint8_t>(maxRRPV);\n  hot_at(set, way) = predicted_live ? 1 : 0;\n  grace_at(set, way) = GRACE_MAX;\n}\n```",
+ "idea": "The parent's AND-gated protection (reused && hot_bit) makes most genuinely-reused-but-SHiP-mispredicted blocks (roms, milc, cactusADM) lose all protection, while OR-gating would over-protect SHiP-false-positives. Instead, use a three-tier scheme: full indefinite protection (tier 2) only when both reused and hot_bit agree; a bounded \"grace\" protection (tier 1, consuming a small per-block 2-bit counter each time it skips aging) when only one of reused/hot_bit is true; and no protection (tier 0) otherwise. Grace is renewed to max on every demand hit, so blocks with ongoing reuse keep earning protection, but a block whose signal is only speculative (one-sided agreement) can't camp forever once reuse stops, fixing the mcf/omnetpp tension without starving roms/milc/cactusADM.",
+ "l2_policy": "lru",
+ "storage_bits": 250112,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "hot_bit per block (SHiP-predicted-live at fill)",
+   "entries": 32768,
+   "bits_per_entry": 1,
+   "bits": 32768,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "grace counter per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "stall counter per set",
+   "entries": 2048,
+   "bits_per_entry": 2,
+   "bits": 4096,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT table",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHiP sampler entries",
+   "entries": 1024,
+   "bits_per_entry": 32,
+   "bits": 32768,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "sampler round-robin pointer",
+   "entries": 64,
+   "bits_per_entry": 4,
+   "bits": 256,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  }
+ ],
+ "header": "#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"access_type.h\"\n#include \"address.h\"\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/fwcounter.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\npublic:\n  // Compact SHIP-lite sampler entry: partial address tag + the SHCT index\n  // that was live when this entry was created (so later we can train the\n  // correct SHCT counter without storing a full IP).\n  struct SampleEntry {\n    bool valid = false;\n    bool used = false;\n    uint16_t tag = 0;\n    uint16_t shct_idx = 0;\n  };\n\n  static constexpr int maxRRPV = 3;\n  static constexpr unsigned SHCT_MAX = 7;\n  static constexpr unsigned SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr uint8_t STALL_MAX = 3;   // 2-bit saturating per-set counter cap\n  static constexpr uint8_t GRACE_MAX = 2;   // 2-bit per-block grace budget\n  static constexpr long SAMPLE_RATE = 32;   // sample 1 of every 32 sets\n\n  long NUM_SET;\n  long NUM_WAY;\n  uint32_t offset_bits;\n  long num_sample_groups;\n\n  std::vector<uint8_t> rrpv_values;   // NUM_SET*NUM_WAY, 2-bit SRRIP RRPV\n  std::vector<uint8_t> hot_bit;       // NUM_SET*NUM_WAY, 1-bit \"SHiP predicted live at fill\"\n  std::vector<uint8_t> grace_counter; // NUM_SET*NUM_WAY, 2-bit bounded protection budget\n  std::vector<uint8_t> stall_counter; // NUM_SET, 2-bit forced-full-age budget\n\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT; // per-cpu\n\n  std::vector<SampleEntry> sampler; // num_sample_groups*NUM_WAY*NUM_CPUS\n  std::vector<uint8_t> rr_ptr;      // num_sample_groups*NUM_CPUS round-robin insertion pointer\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                champsim::address victim_addr, access_type type, uint8_t hit);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                              champsim::address victim_addr, access_type type);\n\nprivate:\n  uint8_t& rrpv_at(long set, long way) { return rrpv_values[static_cast<std::size_t>(set * NUM_WAY + way)]; }\n  uint8_t& hot_at(long set, long way) { return hot_bit[static_cast<std::size_t>(set * NUM_WAY + way)]; }\n  uint8_t& grace_at(long set, long way) { return grace_counter[static_cast<std::size_t>(set * NUM_WAY + way)]; }\n\n  // Tier 2: strong, indefinite protection (until forced full age).\n  // Tier 1: bounded protection, consumes grace budget each time it is used to skip aging.\n  // Tier 0: no protection.\n  int tier_of(long set, long way, bool reused)\n  {\n    bool hot = hot_at(set, way) != 0;\n    if (reused && hot)\n      return 2;\n    if (reused != hot) // XOR: exactly one of the two signals is true\n      return (grace_at(set, way) > 0) ? 1 : 0;\n    return 0;\n  }\n\n  uint32_t shct_index(champsim::address ip) const\n  {\n    return static_cast<uint32_t>(ip.to<uint64_t>() >> 2) % SHCT_PRIME;\n  }\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <iterator>\n\n#include \"champsim.h\"\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), offset_bits(static_cast<uint32_t>(cache->OFFSET_BITS)),\n      num_sample_groups(std::max<long>(1, NUM_SET / SAMPLE_RATE)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(maxRRPV)),\n      hot_bit(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),\n      grace_counter(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),\n      stall_counter(static_cast<std::size_t>(NUM_SET), 0),\n      sampler(static_cast<std::size_t>(num_sample_groups * NUM_WAY * NUM_CPUS)),\n      rr_ptr(static_cast<std::size_t>(num_sample_groups * NUM_CPUS), 0)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\n// find replacement victim\n//\n// Three protection tiers based on the agreement between dynamic LLC reuse\n// (`reused`) and the SHiP prediction made at fill time (`hot_bit`):\n//   tier 2 (strong, indefinite): both signals agree the block is live.\n//   tier 1 (bounded): only one signal is true; protection is allowed but\n//            consumes a small per-block grace budget each time it is used\n//            to skip aging. Once exhausted, the block becomes evictable\n//            like any unprotected block until it is refilled or hit again\n//            (a hit renews the grace budget).\n//   tier 0 (none): neither signal indicates liveness.\n//\n// Eviction prefers tier-0 candidates at RRPV==maxRRPV; if none exist we\n// must still return a way (no bypass allowed), so we fall back to the\n// first candidate at maxRRPV regardless of tier. Aging skips tier>=1 ways\n// (consuming grace for tier 1), bounded by a per-set stall counter that\n// forces a full age (including protected ways) periodically to guarantee\n// progress.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                                   champsim::address full_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)instr_id;\n  (void)ip;\n  (void)full_addr;\n  (void)type;\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (rrpv_at(set, w) == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        int tier = tier_of(set, w, current_set[w].reused);\n        if (tier == 0) {\n          victim = w;\n          break;\n        }\n      }\n    }\n\n    if (victim != -1)\n      return victim;\n    if (any_at_max != -1)\n      return any_at_max;\n\n    // No way has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max<int>(cur_max, rrpv_at(set, w));\n    int delta = maxRRPV - cur_max;\n    if (delta <= 0)\n      delta = 1;\n\n    bool force_full_age = (stall_counter[static_cast<std::size_t>(set)] >= STALL_MAX);\n    bool progressed = false;\n\n    if (!force_full_age) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        int tier = tier_of(set, w, current_set[w].reused);\n        if (tier == 0) {\n          rrpv_at(set, w) = static_cast<uint8_t>(rrpv_at(set, w) + delta);\n          progressed = true;\n        } else if (tier == 1) {\n          if (grace_at(set, w) > 0)\n            --grace_at(set, w);\n        }\n        // tier == 2: untouched, no decrement.\n      }\n    }\n\n    if (force_full_age || !progressed) {\n      for (long w = 0; w < NUM_WAY; ++w)\n        rrpv_at(set, w) = static_cast<uint8_t>(rrpv_at(set, w) + delta);\n      stall_counter[static_cast<std::size_t>(set)] = 0;\n    } else {\n      if (stall_counter[static_cast<std::size_t>(set)] < STALL_MAX)\n        ++stall_counter[static_cast<std::size_t>(set)];\n    }\n  }\n\n  // Safety net: should not be reached given the logic above.\n  return 0;\n}\n\n// called on every LLC lookup (hit or miss)\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  (void)victim_addr;\n  (void)type;\n\n  // SHIP-lite sampler training on a subset of sets, using compact tags and\n  // a round-robin replacement policy for sampler entries (no timestamps\n  // needed).\n  if (set % SAMPLE_RATE == 0) {\n    long sample_idx = (set / SAMPLE_RATE) + num_sample_groups * static_cast<long>(triggering_cpu);\n    auto base = static_cast<std::size_t>(sample_idx * NUM_WAY);\n\n    uint16_t cur_tag = static_cast<uint16_t>((full_addr.to<uint64_t>() >> offset_bits) & 0xFFFFu);\n\n    long match_way = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      const auto& e = sampler[base + static_cast<std::size_t>(w)];\n      if (e.valid && e.tag == cur_tag) {\n        match_way = w;\n        break;\n      }\n    }\n\n    if (match_way != -1) {\n      auto& e = sampler[base + static_cast<std::size_t>(match_way)];\n      SHCT[triggering_cpu][e.shct_idx] -= 1;\n      e.used = true;\n    } else {\n      auto& rr = rr_ptr[static_cast<std::size_t>(sample_idx)];\n      auto& e = sampler[base + static_cast<std::size_t>(rr)];\n\n      if (e.valid && !e.used)\n        SHCT[triggering_cpu][e.shct_idx] += 1;\n\n      e.valid = true;\n      e.used = false;\n      e.tag = cur_tag;\n      e.shct_idx = static_cast<uint16_t>(shct_index(ip));\n\n      rr = static_cast<uint8_t>((rr + 1) % NUM_WAY);\n    }\n  }\n\n  if (hit) {\n    rrpv_at(set, way) = 0;\n    // A demonstrated demand hit renews the block's grace budget, letting\n    // blocks with ongoing reuse keep earning bounded protection even if\n    // their SHiP prediction disagrees with observed reuse.\n    grace_at(set, way) = GRACE_MAX;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                              champsim::address victim_addr, access_type type)\n{\n  (void)full_addr;\n  (void)victim_addr;\n\n  if (access_type{type} == access_type::WRITE) {\n    // Writebacks get default near insertion, no extended protection.\n    rrpv_at(set, way) = static_cast<uint8_t>(maxRRPV - 1);\n    hot_at(set, way) = 0;\n    grace_at(set, way) = 0;\n    return;\n  }\n\n  uint32_t idx = shct_index(ip);\n  bool predicted_live = !SHCT[triggering_cpu][idx].is_max();\n\n  rrpv_at(set, way) = predicted_live ? static_cast<uint8_t>(maxRRPV - 1) : static_cast<uint8_t>(maxRRPV);\n  hot_at(set, way) = predicted_live ? 1 : 0;\n  grace_at(set, way) = GRACE_MAX;\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g08_04/bin/cand_unaware_s1_g08_04",
+ "build_errors": "",
+ "score": {
+  "fitness": 1.01054693289263,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "433.milc-337B",
+  "worst_speedup": 0.9944582263323171,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.0218443682889349,
+    "ipc": 2.088295884793729,
+    "llc_demand_mpki": 0.9826599901734001,
+    "l2_demand_mpki": 1.9745699802543002,
+    "llc_back_inval_pki": 0.0766599992334,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0009236627838198,
+    "ipc": 0.9042220105920747,
+    "llc_demand_mpki": 2.78141,
+    "l2_demand_mpki": 2.82663,
+    "llc_back_inval_pki": 0.06118,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.0238892286021855,
+    "ipc": 0.9333917225835957,
+    "llc_demand_mpki": 4.8180198072792075,
+    "l2_demand_mpki": 5.134209794631608,
+    "llc_back_inval_pki": 0.3770099849196006,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9945309719119763,
+    "ipc": 0.7660779419028251,
+    "llc_demand_mpki": 7.3367999266320005,
+    "l2_demand_mpki": 7.371429926285701,
+    "llc_back_inval_pki": 0.2562699974373,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 1.005820993581548,
+    "ipc": 0.32122094419726477,
+    "llc_demand_mpki": 16.888409493347716,
+    "l2_demand_mpki": 21.80362934589112,
+    "llc_back_inval_pki": 1.150209965493701,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 0.9944582263323171,
+    "ipc": 0.5496510128446291,
+    "llc_demand_mpki": 18.55027925798883,
+    "l2_demand_mpki": 18.56899925724003,
+    "llc_back_inval_pki": 0.9210899631564015,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9953961598157957,
+    "ipc": 0.6121598899405102,
+    "llc_demand_mpki": 28.438889431222215,
+    "l2_demand_mpki": 28.585869428282614,
+    "llc_back_inval_pki": 2.989159940216801,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.0487976501695553,
+    "ipc": 0.16276788946521614,
+    "llc_demand_mpki": 72.03459711861612,
+    "l2_demand_mpki": 84.36652662533893,
+    "llc_back_inval_pki": 12.04754951809802,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The three-tier change mostly hurt: overall fitness dropped (1.0192\u21921.0105). It helped only omnetpp (0.983\u21921.006), confirming grace protection stops churn-camping. But it hurt cactusADM (1.081\u21921.024) and mcf (1.088\u21921.049), and slightly roms/gromacs, because the 2-bit grace counter is too small/rigid\u2014one-sided (reused-only) blocks that are genuinely hot now age out before full benefit is captured, diluting the strong reuse signal the AND-gate exploited. Suggestion: make grace counter size or renewal threshold adaptive per-set (e.g., scale with set's current mcf/cactusADM-like reuse density) rather than fixed 2-bit, to recover lost protection for truly hot blocks without re-enabling omnetpp camping."
+}

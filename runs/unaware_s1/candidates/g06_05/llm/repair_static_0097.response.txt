@@ -1,0 +1,270 @@
+IDEA: Replace the parent's binary SHiP-confidence bit with a 3-level confidence tier derived from a (now smaller) 3-bit SHCT counter, giving three grace caps (tight/medium/generous) instead of two. Strongly-live signatures get the full CAP_HOT grace (preserving long-lived protection on mcf/cactusADM/roms-style traces), strongly-dead-leaning signatures get a tight CAP_COLD grace (fixing omnetpp-style pathologies), and the broad moderately-confident middle band gets an intermediate CAP_MED grace instead of being lumped with "dead". Storage was reduced (smaller SHCT and narrower, smaller sampler) to fit the 32 KiB budget while keeping the same per-block RRPV/grace-counter/confidence-tier structures.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "protect grace counter per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "grace-confidence level per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 0.1},
+  {"name": "SHCT counters", "entries": 4096, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.1},
+  {"name": "Sampler entries (tag+ip_tag+used+valid+last_used)", "entries": 1024, "bits_per_entry": 26, "reads_per_access": 0.05, "writes_per_access": 0.05}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/bits.h"
+#include "msl/fwcounter.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
+  uint8_t& get_protect(long set, long way);
+  uint8_t& get_grace(long set, long way);
+
+public:
+  static constexpr int maxRRPV = 3;
+  // Three-level grace caps indexed by confidence level (0 = cold/dead-leaning,
+  // 1 = medium confidence, 2 = hot/live-leaning).
+  static constexpr uint8_t CAP_COLD = 1;
+  static constexpr uint8_t CAP_MED = 2;
+  static constexpr uint8_t CAP_HOT = 3;
+  static constexpr std::array<uint8_t, 3> CAP_LEVELS = {CAP_COLD, CAP_MED, CAP_HOT};
+
+  static constexpr std::size_t SHCT_SIZE = 4096;
+  static constexpr unsigned SHCT_PRIME = 4093;
+  static constexpr unsigned SHCT_MAX = 7;
+  static constexpr unsigned SHCT_LOW_THRESH = 1;  // counter <= this -> hot (level 2)
+  static constexpr unsigned SHCT_HIGH_THRESH = 6; // counter >= this -> cold (level 0)
+  static constexpr long SAMPLE_RATE = 32;         // sample every 32nd set
+
+  // Small shadow-tag sampler used only to approximately train the SHCT
+  // (not used for real eviction decisions). Narrow fields keep storage low:
+  // tag/ip_tag carry only their low 10 bits, last_used only its low 4 bits.
+  class SamplerEntry {
+  public:
+    bool valid = false;
+    bool used = false;
+    uint16_t tag = 0;    // 10 meaningful bits
+    uint16_t ip_tag = 0; // 10 meaningful bits
+    uint8_t last_used = 0; // 4 meaningful bits
+  };
+
+  long NUM_SET, NUM_WAY;
+  long sampled_sets = 0;
+  uint64_t access_count = 0;
+
+  std::vector<SamplerEntry> sampler;
+  std::vector<int> rrpv_values;
+  std::vector<uint8_t> protect_cnt;
+  std::vector<uint8_t> grace_level; // 0,1,2 confidence tier set at fill time
+
+  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+#include "champsim.h"
+
+// initialize replacement state
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      sampled_sets(std::max<long>(1, NUM_SET / SAMPLE_RATE)),
+      sampler(static_cast<std::size_t>(sampled_sets) * static_cast<std::size_t>(NUM_WAY) * static_cast<std::size_t>(NUM_CPUS)),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      protect_cnt(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0}),
+      grace_level(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{1})
+{
+  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });
+}
+
+int& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+uint8_t& CANDIDATE_POLICY::get_protect(long set, long way) { return protect_cnt.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+uint8_t& CANDIDATE_POLICY::get_grace(long set, long way) { return grace_level.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+// find replacement victim
+//
+// Combines Parent B's bounded aging-skip grace counter (protect_cnt) with
+// a three-level SHiP-confidence gate (grace_level) instead of the parent's
+// binary hot_bit. The grace cap applied to a reused block now depends on
+// which confidence tier its inserting signature fell into at fill time:
+// strongly-live signatures (low SHCT counter) get the full CAP_HOT grace,
+// identical to Parent B's original uniform protection (preserving mcf/
+// cactusADM/roms wins); strongly-dead-leaning signatures (near-saturated
+// SHCT counter) get the tight CAP_COLD grace, fixing the omnetpp
+// pathology; and the broad middle band of moderately-confident signatures
+// -- which the parent's single threshold lumped in with "dead-leaning" and
+// thus over-penalized -- now gets an intermediate CAP_MED grace, retaining
+// more protection than the parent gave them without going back to a single
+// global cap.
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                                   champsim::address full_addr, access_type type)
+{
+  auto rrpv_begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  auto protect_begin = std::next(std::begin(protect_cnt), set * NUM_WAY);
+  auto grace_begin = std::next(std::begin(grace_level), set * NUM_WAY);
+
+  for (int round = 0; round < 3; ++round) {
+    long victim = -1;
+    long any_at_max = -1;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      int rrpv = *std::next(rrpv_begin, w);
+      if (rrpv == maxRRPV) {
+        if (any_at_max == -1)
+          any_at_max = w;
+        uint8_t cap = CAP_LEVELS[*std::next(grace_begin, w)];
+        bool protected_block = current_set[w].reused && (*std::next(protect_begin, w) < cap);
+        if (!protected_block) {
+          victim = w;
+          break;
+        }
+      }
+    }
+    if (victim != -1)
+      return victim;
+    if (any_at_max != -1)
+      return any_at_max; // all maxRRPV candidates currently protected; must still evict one
+
+    // No block has reached maxRRPV yet: age the set.
+    int cur_max = 0;
+    for (long w = 0; w < NUM_WAY; ++w)
+      cur_max = std::max(cur_max, *std::next(rrpv_begin, w));
+    int delta = maxRRPV - cur_max;
+    if (delta == 0)
+      delta = 1;
+
+    bool progressed = false;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      uint8_t cap = CAP_LEVELS[*std::next(grace_begin, w)];
+      bool protected_block = current_set[w].reused && (*std::next(protect_begin, w) < cap);
+      if (!protected_block) {
+        *std::next(rrpv_begin, w) += delta;
+        if (current_set[w].reused)
+          *std::next(protect_begin, w) = 0; // paid its exhaustion cost; fresh start
+        progressed = true;
+      } else {
+        auto& pc = *std::next(protect_begin, w);
+        if (pc < cap)
+          ++pc; // consume one unit of grace for this skip
+      }
+    }
+    if (!progressed) {
+      for (long w = 0; w < NUM_WAY; ++w) {
+        *std::next(rrpv_begin, w) += delta;
+        *std::next(protect_begin, w) = CAP_HOT; // force grace-exhausted for all caps next round
+      }
+    }
+  }
+
+  return 0; // guarantee a valid way is always returned
+}
+
+// called on every cache hit and cache fill
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  // Approximate SHCT training via a small shadow-tag sampler on a subset of
+  // sets. Trains the SHCT entry of the PC that originally inserted a
+  // sampler slot: decrement (toward "predicted live") on a sampler hit,
+  // increment (toward "predicted dead") when a never-reused slot is
+  // evicted from the sampler.
+  if ((set % SAMPLE_RATE) == 0) {
+    long s_idx = set / SAMPLE_RATE;
+    std::size_t base = (static_cast<std::size_t>(triggering_cpu) * static_cast<std::size_t>(sampled_sets) + static_cast<std::size_t>(s_idx))
+                        * static_cast<std::size_t>(NUM_WAY);
+    auto s_set_begin = std::next(std::begin(sampler), static_cast<std::ptrdiff_t>(base));
+    auto s_set_end = std::next(s_set_begin, NUM_WAY);
+
+    uint16_t addr_tag = static_cast<uint16_t>(full_addr.to<uint64_t>()) & 0x3FFu;
+
+    auto match = std::find_if(s_set_begin, s_set_end, [&](const SamplerEntry& e) { return e.valid && e.tag == addr_tag; });
+
+    if (match != s_set_end) {
+      auto SHCT_idx = static_cast<std::size_t>(match->ip_tag) % SHCT_PRIME;
+      SHCT[triggering_cpu][SHCT_idx] -= 1;
+      match->used = true;
+    } else {
+      match = std::min_element(s_set_begin, s_set_end, [](const SamplerEntry& a, const SamplerEntry& b) { return a.last_used < b.last_used; });
+
+      if (!match->used) {
+        auto SHCT_idx = static_cast<std::size_t>(match->ip_tag) % SHCT_PRIME;
+        SHCT[triggering_cpu][SHCT_idx] += 1;
+      }
+
+      match->valid = true;
+      match->tag = addr_tag;
+      match->ip_tag = static_cast<uint16_t>(ip.to<uint64_t>()) & 0x3FFu;
+      match->used = false;
+    }
+
+    match->last_used = static_cast<uint8_t>(access_count & 0xFu);
+    ++access_count;
+  }
+
+  if (hit) {
+    get_rrpv(set, way) = 0;
+    get_protect(set, way) = 0; // a real hit fully refreshes protection grace
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                              champsim::address victim_addr, access_type type)
+{
+  get_protect(set, way) = 0;
+
+  // handle writeback access: no useful PC signature available
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    get_grace(set, way) = 1; // medium confidence by default for signature-less fills
+    return;
+  }
+
+  uint16_t ip_tag = static_cast<uint16_t>(ip.to<uint64_t>()) & 0x3FFu;
+  auto SHCT_idx = static_cast<std::size_t>(ip_tag) % SHCT_PRIME;
+  unsigned counter_val = SHCT[triggering_cpu][SHCT_idx].value();
+
+  uint8_t level;
+  bool predicted_dead;
+  if (counter_val <= SHCT_LOW_THRESH) {
+    level = 2; // hot / strongly-live
+    predicted_dead = false;
+  } else if (counter_val >= SHCT_HIGH_THRESH) {
+    level = 0; // cold / strongly-dead-leaning
+    predicted_dead = true;
+  } else {
+    level = 1; // medium confidence
+    predicted_dead = false;
+  }
+
+  get_rrpv(set, way) = predicted_dead ? maxRRPV : (maxRRPV - 1);
+  get_grace(set, way) = level;
+}
+```

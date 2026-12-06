@@ -1,0 +1,3 @@
+The change didn't help overall (fitness dropped 1.0419→1.0327). It hurt most on cactusADM (1.107→1.079), mcf_s (1.217→1.195), roms_s (1.066→1.059), and lbm (0.978→0.956), while gromacs/wrf/omnetpp/milc stayed flat. The higher 3-bit threshold (6/7) with symmetric ±1 hysteresis makes the gate too slow to shut off reprieve on streaming/thrashing sets (lbm, cactusADM, mcf_s), letting wasted rescues persist longer and raising back-invalidations/MPKI, while the hoped-for wrf/omnetpp recovery didn't materialize.
+
+Suggestion: use asymmetric updates (increment wasted-rescue counter by 2, successful hit by 1) so streaming sets saturate and gate off quickly, while still allowing occasional-hit sets to recover.

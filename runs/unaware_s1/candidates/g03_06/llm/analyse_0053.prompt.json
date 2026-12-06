@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g03_06, fitness 1.0073. Idea: Keep SHIP-lite insertion (PC-indexed SHCT trained via a small fixed-size sampler) but shrink the sampler and SHCT tables to a configuration-independent fixed size so total state fits the budget, and keep the storage-free tweak of preferring eviction of never-reused blocks among max-RRPV candidates (using the free per-block `reused` bit) before falling back to the first max-RRPV way. This keeps SHIP's dead-block prediction for insertion while adding zero extra per-block storage for the tie-break refinement.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 1.022 | 0.98 | 0.11 |\n| 654.roms_s-1613B | 1.083 | 1.005 | 2.76 | 0.11 |\n| 436.cactusADM-1804B | 1.071 | 1.033 | 4.76 | 0.21 |\n| 481.wrf-1281B | 0.992 | 0.996 | 7.33 | 0.39 |\n| 471.omnetpp-188B | 1.005 | 1.001 | 16.86 | 1.76 |\n| 433.milc-337B | 1.029 | 0.995 | 18.55 | 1.30 |\n| 470.lbm-1274B | 0.995 | 0.995 | 28.44 | 4.86 |\n| 605.mcf_s-1644B | 0.997 | 1.013 | 73.51 | 18.72 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_lru, fitness 1.0000. Idea: The repository lru policy (baseline bl07_incl_l2lru512k_llclru).\nNew: g01_06, fitness 0.9104. Idea: Replace plain recency (LRU) with SHiP-style signature-based reuse prediction layered on SRRIP aging, using the LLC's own \"reused\" bit (hit-before-eviction) to train a small PC-signature table that predicts whether an incoming block will be re-referenced. To make the policy robust on streaming/thrashing traces (lbm, milc) where SHiP signatures are weak/neutral, add a light DRRIP-style set-dueling mechanism (SRRIP vs BRRIP insertion) that only kicks in when the signature prediction is inconclusive, giving strong predictions (clearly reused / clearly dead) priority and letting dueling pick the best generic insertion depth otherwise.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.000 | 0.936 | 1.23 | 1.23 |\n| 654.roms_s-1613B | 1.000 | 1.074 | 2.26 | 2.92 |\n| 436.cactusADM-1804B | 1.000 | 0.877 | 5.85 | 12.06 |\n| 481.wrf-1281B | 1.000 | 0.899 | 8.68 | 12.49 |\n| 471.omnetpp-188B | 1.000 | 0.824 | 22.11 | 31.27 |\n| 433.milc-337B | 1.000 | 1.003 | 18.47 | 25.76 |\n| 470.lbm-1274B | 1.000 | 0.777 | 39.01 | 56.69 |\n| 605.mcf_s-1644B | 1.000 | 0.928 | 79.99 | 128.89 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

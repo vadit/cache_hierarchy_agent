@@ -1,0 +1,151 @@
+{
+ "id": "g08_00",
+ "generation": 8,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "g06_02"
+ ],
+ "repairs": 0,
+ "response_text": "IDEA: The parent resets a reused block's grace counter to full exhaustion-free state (i.e. maximal protection, up to the per-set cap) on *every* single hit, so a block that got reused only once is treated identically to one that has been reused many times \u2014 this over-protects one-off hits common in streaming-heavy traces (wrf, lbm) while giving no extra credit to truly hot blocks. I replace the \"reset-to-max-on-hit\" grace model with an accumulating credit model: each real hit adds +1 unit of grace (clamped at the set's dueling-selected cap), and each time the block is skipped as \"protected\" during victim search/aging it spends 1 unit of that credit. A block needs to prove repeated reuse to earn full protection, while incidental single hits only buy it one skip, better matching actual future-reuse likelihood without adding any new storage (reuses the same 2-bit per-block field).\n\nL2_POLICY: lru\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Grace-credit counter per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"PSEL counter\", \"entries\": 1, \"bits_per_entry\": 10, \"reads_per_access\": 0.05, \"writes_per_access\": 0.05},\n  {\"name\": \"Sticky follower_cap register\", \"entries\": 1, \"bits_per_entry\": 2, \"reads_per_access\": 0.05, \"writes_per_access\": 0.05},\n  {\"name\": \"SHCT table\", \"entries\": 16384, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 0.5},\n  {\"name\": \"SHIP sampler table (addr tag+ip sig+LRU+valid/used)\", \"entries\": 1024, \"bits_per_entry\": 70, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Global sampler access counter\", \"entries\": 1, \"bits_per_entry\": 64, \"reads_per_access\": 0.03, \"writes_per_access\": 0.03}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_SHIP_PROTECT_GRACE_CREDIT_H\n#define REPLACEMENT_SHIP_PROTECT_GRACE_CREDIT_H\n\n#include <array>\n#include <vector>\n#include <cstdint>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n  uint8_t& get_grace(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr uint8_t PROTECT_CAP_TIGHT = 1; // aggressive aging cap (omnetpp-like)\n  static constexpr uint8_t PROTECT_CAP_LOOSE = 3; // lenient aging cap (mcf-like)\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  static constexpr uint16_t PSEL_MAX = 1023;\n  static constexpr uint16_t PSEL_MID = 512;\n  static constexpr uint16_t PSEL_HIGH = 640; // hysteresis: switch followers to LOOSE only above this\n  static constexpr uint16_t PSEL_LOW = 384;  // hysteresis: switch followers to TIGHT only below this\n  static constexpr long LEADER_SPACING = 64; // 1 tight + 1 loose leader set per 64 sets\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n  uint16_t PSEL = PSEL_MID;\n  uint8_t follower_cap = PROTECT_CAP_LOOSE; // sticky hysteresis decision for follower sets\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  std::vector<uint8_t> grace_cnt; // per-block accumulating reuse-credit counter\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  bool is_tight_leader(long set) const;\n  bool is_loose_leader(long set) const;\n  uint8_t get_cap(long set);\n  void train_psel(long set, uint8_t hit);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      grace_cnt(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0}),\n      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\nuint8_t& CANDIDATE_POLICY::get_grace(long set, long way) { return grace_cnt.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nbool CANDIDATE_POLICY::is_tight_leader(long set) const { return (set % LEADER_SPACING) == 0; }\nbool CANDIDATE_POLICY::is_loose_leader(long set) const { return (set % LEADER_SPACING) == (LEADER_SPACING / 2); }\n\n// Sticky hysteresis follower-cap decision, unchanged from parent: follower\n// sets only flip their cap when PSEL moves decisively past one of the two\n// outer thresholds, avoiding flip-flopping near the midpoint.\nuint8_t CANDIDATE_POLICY::get_cap(long set)\n{\n  if (is_tight_leader(set))\n    return PROTECT_CAP_TIGHT;\n  if (is_loose_leader(set))\n    return PROTECT_CAP_LOOSE;\n\n  if (PSEL >= PSEL_HIGH)\n    follower_cap = PROTECT_CAP_LOOSE;\n  else if (PSEL <= PSEL_LOW)\n    follower_cap = PROTECT_CAP_TIGHT;\n  // else: keep whatever follower_cap currently is (hysteresis dead-zone)\n\n  return follower_cap;\n}\n\nvoid CANDIDATE_POLICY::train_psel(long set, uint8_t hit)\n{\n  if (is_tight_leader(set)) {\n    if (!hit && PSEL < PSEL_MAX)\n      ++PSEL;\n  } else if (is_loose_leader(set)) {\n    if (!hit && PSEL > 0)\n      --PSEL;\n  }\n}\n\n// find replacement victim\n//\n// Grace-credit model: a reused block's protection is no longer reset to\n// \"full cap\" on every hit. Instead each hit adds one unit of credit\n// (clamped at the set's dueling-selected cap), and each time the block is\n// skipped as protected during victim search / RRIP aging it spends one\n// unit. A block must earn repeated reuse to accumulate strong protection;\n// a single incidental hit only buys it one skip.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  auto rrpv_begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto grace_begin = std::next(std::begin(grace_cnt), set * NUM_WAY);\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int rrpv = *std::next(rrpv_begin, w);\n      if (rrpv == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        bool protected_block = current_set[w].reused && (*std::next(grace_begin, w) > 0);\n        if (!protected_block) {\n          victim = w;\n          break;\n        }\n      }\n    }\n    if (victim != -1)\n      return victim;\n    if (any_at_max != -1) {\n      // All maxRRPV candidates are currently protected; forced to evict\n      // one anyway, but the others that remain in the set still pay the\n      // cost of having been (again) skipped this round.\n      for (long w = 0; w < NUM_WAY; ++w) {\n        if (*std::next(rrpv_begin, w) == maxRRPV && w != any_at_max) {\n          auto& g = *std::next(grace_begin, w);\n          if (g > 0)\n            --g;\n        }\n      }\n      return any_at_max;\n    }\n\n    // No block has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max(cur_max, *std::next(rrpv_begin, w));\n    int delta = maxRRPV - cur_max;\n    if (delta == 0)\n      delta = 1; // safety: force progress if something unexpected happened\n\n    bool progressed = false;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      bool protected_block = current_set[w].reused && (*std::next(grace_begin, w) > 0);\n      if (!protected_block) {\n        *std::next(rrpv_begin, w) += delta;\n        progressed = true;\n      } else {\n        auto& g = *std::next(grace_begin, w);\n        if (g > 0)\n          --g; // spend one unit of accumulated reuse-credit for this skip\n      }\n    }\n    if (!progressed) {\n      // Every block in the set is still within its protection credit: force\n      // a sweep anyway and drain all credit so the next round can make\n      // progress.\n      for (long w = 0; w < NUM_WAY; ++w) {\n        *std::next(rrpv_begin, w) += delta;\n        *std::next(grace_begin, w) = 0;\n      }\n    }\n  }\n\n  // Should not be reached, but guarantee a valid way is always returned.\n  return 0;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // train the set-dueling selector from the real hit/miss outcome of this\n  // access (only leader sets actually move PSEL; follower sets are inert)\n  train_psel(set, hit);\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit) {\n    get_rrpv(set, way) = 0;\n    // accumulate one unit of reuse-credit, clamped by the set's current\n    // dueling-selected cap (tight sets cap out quickly at 1; loose sets\n    // allow up to 3, but still require multiple real hits to reach it)\n    uint8_t cap = get_cap(set);\n    auto& g = get_grace(set, way);\n    if (g < cap)\n      ++g;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  get_grace(set, way) = 0;\n\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n```",
+ "idea": "The parent resets a reused block's grace counter to full exhaustion-free state (i.e. maximal protection, up to the per-set cap) on *every* single hit, so a block that got reused only once is treated identically to one that has been reused many times \u2014 this over-protects one-off hits common in streaming-heavy traces (wrf, lbm) while giving no extra credit to truly hot blocks. I replace the \"reset-to-max-on-hit\" grace model with an accumulating credit model: each real hit adds +1 unit of grace (clamped at the set's dueling-selected cap), and each time the block is skipped as \"protected\" during victim search/aging it spends 1 unit of that credit. A block needs to prove repeated reuse to earn full protection, while incidental single hits only buy it one skip, better matching actual future-reuse likelihood without adding any new storage (reuses the same 2-bit per-block field).",
+ "l2_policy": "lru",
+ "storage_bits": 251980,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Grace-credit counter per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "PSEL counter",
+   "entries": 1,
+   "bits_per_entry": 10,
+   "bits": 10,
+   "reads_per_access": 0.05,
+   "writes_per_access": 0.05
+  },
+  {
+   "name": "Sticky follower_cap register",
+   "entries": 1,
+   "bits_per_entry": 2,
+   "bits": 2,
+   "reads_per_access": 0.05,
+   "writes_per_access": 0.05
+  },
+  {
+   "name": "SHCT table",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.5
+  },
+  {
+   "name": "SHIP sampler table (addr tag+ip sig+LRU+valid/used)",
+   "entries": 1024,
+   "bits_per_entry": 70,
+   "bits": 71680,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Global sampler access counter",
+   "entries": 1,
+   "bits_per_entry": 64,
+   "bits": 64,
+   "reads_per_access": 0.03,
+   "writes_per_access": 0.03
+  }
+ ],
+ "header": "#ifndef REPLACEMENT_SHIP_PROTECT_GRACE_CREDIT_H\n#define REPLACEMENT_SHIP_PROTECT_GRACE_CREDIT_H\n\n#include <array>\n#include <vector>\n#include <cstdint>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n  uint8_t& get_grace(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr uint8_t PROTECT_CAP_TIGHT = 1; // aggressive aging cap (omnetpp-like)\n  static constexpr uint8_t PROTECT_CAP_LOOSE = 3; // lenient aging cap (mcf-like)\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  static constexpr uint16_t PSEL_MAX = 1023;\n  static constexpr uint16_t PSEL_MID = 512;\n  static constexpr uint16_t PSEL_HIGH = 640; // hysteresis: switch followers to LOOSE only above this\n  static constexpr uint16_t PSEL_LOW = 384;  // hysteresis: switch followers to TIGHT only below this\n  static constexpr long LEADER_SPACING = 64; // 1 tight + 1 loose leader set per 64 sets\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n  uint16_t PSEL = PSEL_MID;\n  uint8_t follower_cap = PROTECT_CAP_LOOSE; // sticky hysteresis decision for follower sets\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  std::vector<uint8_t> grace_cnt; // per-block accumulating reuse-credit counter\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  bool is_tight_leader(long set) const;\n  bool is_loose_leader(long set) const;\n  uint8_t get_cap(long set);\n  void train_psel(long set, uint8_t hit);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      grace_cnt(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0}),\n      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\nuint8_t& CANDIDATE_POLICY::get_grace(long set, long way) { return grace_cnt.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nbool CANDIDATE_POLICY::is_tight_leader(long set) const { return (set % LEADER_SPACING) == 0; }\nbool CANDIDATE_POLICY::is_loose_leader(long set) const { return (set % LEADER_SPACING) == (LEADER_SPACING / 2); }\n\n// Sticky hysteresis follower-cap decision, unchanged from parent: follower\n// sets only flip their cap when PSEL moves decisively past one of the two\n// outer thresholds, avoiding flip-flopping near the midpoint.\nuint8_t CANDIDATE_POLICY::get_cap(long set)\n{\n  if (is_tight_leader(set))\n    return PROTECT_CAP_TIGHT;\n  if (is_loose_leader(set))\n    return PROTECT_CAP_LOOSE;\n\n  if (PSEL >= PSEL_HIGH)\n    follower_cap = PROTECT_CAP_LOOSE;\n  else if (PSEL <= PSEL_LOW)\n    follower_cap = PROTECT_CAP_TIGHT;\n  // else: keep whatever follower_cap currently is (hysteresis dead-zone)\n\n  return follower_cap;\n}\n\nvoid CANDIDATE_POLICY::train_psel(long set, uint8_t hit)\n{\n  if (is_tight_leader(set)) {\n    if (!hit && PSEL < PSEL_MAX)\n      ++PSEL;\n  } else if (is_loose_leader(set)) {\n    if (!hit && PSEL > 0)\n      --PSEL;\n  }\n}\n\n// find replacement victim\n//\n// Grace-credit model: a reused block's protection is no longer reset to\n// \"full cap\" on every hit. Instead each hit adds one unit of credit\n// (clamped at the set's dueling-selected cap), and each time the block is\n// skipped as protected during victim search / RRIP aging it spends one\n// unit. A block must earn repeated reuse to accumulate strong protection;\n// a single incidental hit only buys it one skip.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  auto rrpv_begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto grace_begin = std::next(std::begin(grace_cnt), set * NUM_WAY);\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int rrpv = *std::next(rrpv_begin, w);\n      if (rrpv == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        bool protected_block = current_set[w].reused && (*std::next(grace_begin, w) > 0);\n        if (!protected_block) {\n          victim = w;\n          break;\n        }\n      }\n    }\n    if (victim != -1)\n      return victim;\n    if (any_at_max != -1) {\n      // All maxRRPV candidates are currently protected; forced to evict\n      // one anyway, but the others that remain in the set still pay the\n      // cost of having been (again) skipped this round.\n      for (long w = 0; w < NUM_WAY; ++w) {\n        if (*std::next(rrpv_begin, w) == maxRRPV && w != any_at_max) {\n          auto& g = *std::next(grace_begin, w);\n          if (g > 0)\n            --g;\n        }\n      }\n      return any_at_max;\n    }\n\n    // No block has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max(cur_max, *std::next(rrpv_begin, w));\n    int delta = maxRRPV - cur_max;\n    if (delta == 0)\n      delta = 1; // safety: force progress if something unexpected happened\n\n    bool progressed = false;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      bool protected_block = current_set[w].reused && (*std::next(grace_begin, w) > 0);\n      if (!protected_block) {\n        *std::next(rrpv_begin, w) += delta;\n        progressed = true;\n      } else {\n        auto& g = *std::next(grace_begin, w);\n        if (g > 0)\n          --g; // spend one unit of accumulated reuse-credit for this skip\n      }\n    }\n    if (!progressed) {\n      // Every block in the set is still within its protection credit: force\n      // a sweep anyway and drain all credit so the next round can make\n      // progress.\n      for (long w = 0; w < NUM_WAY; ++w) {\n        *std::next(rrpv_begin, w) += delta;\n        *std::next(grace_begin, w) = 0;\n      }\n    }\n  }\n\n  // Should not be reached, but guarantee a valid way is always returned.\n  return 0;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // train the set-dueling selector from the real hit/miss outcome of this\n  // access (only leader sets actually move PSEL; follower sets are inert)\n  train_psel(set, hit);\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit) {\n    get_rrpv(set, way) = 0;\n    // accumulate one unit of reuse-credit, clamped by the set's current\n    // dueling-selected cap (tight sets cap out quickly at 1; loose sets\n    // allow up to 3, but still require multiple real hits to reach it)\n    uint8_t cap = get_cap(set);\n    auto& g = get_grace(set, way);\n    if (g < cap)\n      ++g;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  get_grace(set, way) = 0;\n\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g08_00/bin/cand_unaware_s1_g08_00",
+ "build_errors": "",
+ "score": {
+  "fitness": 1.0345917154333937,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "481.wrf-1281B",
+  "worst_speedup": 0.99190286100233,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.0201291744596137,
+    "ipc": 2.084790622812012,
+    "llc_demand_mpki": 0.9835399901646,
+    "l2_demand_mpki": 1.9684899803151001,
+    "llc_back_inval_pki": 0.1827799981722,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0929331973394403,
+    "ipc": 0.9873422818204842,
+    "llc_demand_mpki": 2.23709,
+    "l2_demand_mpki": 2.81342,
+    "llc_back_inval_pki": 2.54357,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.1205173260382464,
+    "ipc": 1.0214792459174924,
+    "llc_demand_mpki": 4.102899835884006,
+    "l2_demand_mpki": 5.219369791225208,
+    "llc_back_inval_pki": 4.2802998287880065,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.99190286100233,
+    "ipc": 0.7640535325544832,
+    "llc_demand_mpki": 7.4346899256531005,
+    "l2_demand_mpki": 7.5665999243340005,
+    "llc_back_inval_pki": 6.6377499336225005,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 1.004259719698409,
+    "ipc": 0.3207223327404621,
+    "llc_demand_mpki": 16.817449495476517,
+    "l2_demand_mpki": 21.41367935758962,
+    "llc_back_inval_pki": 11.21899966343001,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.0290728938303846,
+    "ipc": 0.5687830251763719,
+    "llc_demand_mpki": 18.07557927697683,
+    "l2_demand_mpki": 18.57815925687363,
+    "llc_back_inval_pki": 20.17049919318003,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9953553538823102,
+    "ipc": 0.6121347946500522,
+    "llc_demand_mpki": 28.457599430848013,
+    "l2_demand_mpki": 28.637309427253815,
+    "llc_back_inval_pki": 15.197769696044608,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.0297815991916306,
+    "ipc": 0.15981669818142621,
+    "llc_demand_mpki": 72.02849711886012,
+    "l2_demand_mpki": 83.87024664519014,
+    "llc_back_inval_pki": 33.87145864514165,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The change mostly hurt: overall fitness dropped (1.0346 vs 1.0416). It helped omnetpp (0.992\u21921.004) and gromacs/wrf slightly, where accumulating credit avoids over-protecting one-off hits. But it badly hurt mcf (1.089\u21921.030) and cactusADM (1.137\u21921.121), the exact traces the idea targeted \u2014 accumulating credit slowly means truly hot reused blocks take longer to earn protection, increasing evictions/back-invalidations before credit builds up. Suggestion: give an initial partial grace boost (e.g. +2) on first hit instead of +1, so legitimately reused blocks reach protection faster, while still capping single-hit streaming blocks lower than the max."
+}

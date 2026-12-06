@@ -1,0 +1,251 @@
+IDEA: Replace the parent's fixed reprieve cap (always 3, decoupled from any learned signal) with a per-block reprieve *budget* whose initial value is derived directly from the SHiP SHCT counter of the filling (or re-referencing) PC: PCs with a near-saturated "dies-without-reuse" counter get budget 0 (no cross-level query ever issued, saving query traffic and evicting immediately — targets lbm/milc/roms streaming), while PCs with low counters (historically reused) get budget up to 3. The budget is refreshed to the *current* tier value (not just reset to a constant) on every genuine LLC hit, so a block's protection tracks its PC's live reuse confidence instead of a one-size-fits-all cap, better serving mcf_s/omnetpp/cactusADM without over-protecting dead lines.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per LLC block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Reprieve budget per LLC block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 0.3},
+  {"name": "SHCT saturating counters", "entries": 16384, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "SHiP sampler entries (valid+used+addr_tag+ip_tag+recency)", "entries": 512, "bits_per_entry": 82, "reads_per_access": 1, "writes_per_access": 1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_SHIP_ADAPTIVE_BUDGET_H
+#define REPLACEMENT_SHIP_ADAPTIVE_BUDGET_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/bits.h"
+#include "msl/stat_methods.h"
+#include "hierarchy_view.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
+  uint8_t& get_reprieve_budget(long set, long way);
+
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SHCT_SIZE = 16384;
+  static constexpr unsigned SHCT_PRIME = 16381;
+
+  // Simple explicit 3-bit saturating counter (0..7). We implement our own
+  // instead of relying on champsim::msl::fwcounter's possibly-opaque API, so
+  // that we can cheaply read back the raw value for confidence tiering.
+  struct CANDIDATE_POLICY_SatCounter {
+    uint8_t val = 0;
+    static constexpr uint8_t MAXV = 7;
+    void inc() { if (val < MAXV) ++val; }
+    void dec() { if (val > 0) --val; }
+    [[nodiscard]] uint8_t value() const { return val; }
+    [[nodiscard]] bool is_max() const { return val == MAXV; }
+  };
+
+  class SAMPLER_class
+  {
+  public:
+    bool valid = false;
+    bool used = false;
+    champsim::address address{};
+    champsim::address ip{};
+    uint64_t last_used = 0;
+  };
+
+  long NUM_SET, NUM_WAY;
+
+  // read-only view into upper-level (L2/L1) residency/reuse state
+  champsim::hierarchy_view view;
+
+  // sampler state
+  std::vector<SAMPLER_class> sampler;
+  std::vector<int> rrpv_values;
+
+  // Per-block reprieve budget (2 bits): how many more times this resident
+  // line may be spared from eviction by the cross-level upper-reuse check.
+  // Initialised at fill time (and refreshed on every genuine LLC hit) from
+  // the filling/hitting PC's current SHiP confidence (SHCT value), instead
+  // of a fixed constant as in the parent policy: PCs whose lines reliably
+  // die without reuse get budget 0 (no cross-level query is even issued),
+  // while PCs with historically strong reuse get up to 3 reprieves.
+  std::vector<uint8_t> reprieve_budget;
+
+  champsim::msl::categorizer<long> set_categorizer;
+  champsim::data::bits sampler_tag_bits;
+
+  uint64_t access_count = 0;
+
+  std::vector<std::array<CANDIDATE_POLICY_SatCounter, SHCT_SIZE>> SHCT;
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+
+  [[nodiscard]] static uint8_t tier_cap(uint8_t shct_val);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+#include <iterator>
+
+#include "champsim.h"
+
+// initialize replacement state
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), view(cache),
+      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      reprieve_budget(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0}),
+      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),
+      sampler_tag_bits(cache->OFFSET_BITS)
+{
+  SHCT.resize(NUM_CPUS);
+}
+
+int& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+uint8_t& CANDIDATE_POLICY::get_reprieve_budget(long set, long way) { return reprieve_budget.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+uint8_t CANDIDATE_POLICY::tier_cap(uint8_t shct_val)
+{
+  // Map the 3-bit SHCT confidence (0 = reliably reused, 7 = reliably dies
+  // without reuse) onto a 0..3 reprieve budget. PCs predicted dead get no
+  // cross-level protection at all (budget 0: find_victim will not even issue
+  // the upper-level query), while PCs predicted live get full protection.
+  if (shct_val >= 6) return 0;
+  if (shct_val >= 4) return 1;
+  if (shct_val >= 2) return 2;
+  return 3;
+}
+
+// find replacement victim
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                       champsim::address full_addr, access_type type)
+{
+  // look for the maxRRPV line
+  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  auto end = std::next(begin, NUM_WAY);
+
+  auto victim = std::max_element(begin, end);
+  if (auto rrpv_update = maxRRPV - *victim; rrpv_update != 0)
+    for (auto it = begin; it != end; ++it)
+      *it += rrpv_update;
+
+  assert(begin <= victim);
+  assert(victim < end);
+  long victim_way = std::distance(begin, victim);
+
+  // Cross-level protection, gated by the PC-confidence-derived reprieve
+  // budget of this specific resident block. A block whose filling/hitting
+  // PC was known to reliably die without reuse has budget 0 and is evicted
+  // immediately with no upper-level query at all (saving query traffic on
+  // streaming workloads); a block from a historically-reused PC gets up to
+  // 3 chances to be spared if the upper levels show it is still hot.
+  auto& budget = get_reprieve_budget(set, victim_way);
+  if (budget > 0) {
+    const auto& cand = current_set[victim_way];
+    if (cand.valid && view.upper_resident(cand.address) && view.upper_rereferenced(cand.address)) {
+      *victim = maxRRPV - 1;
+      auto victim2 = std::max_element(begin, end);
+      if (*victim2 == maxRRPV) {
+        budget -= 1; // consume one unit of reprieve budget
+        victim_way = std::distance(begin, victim2);
+      }
+      // otherwise no other candidate is at maxRRPV; fall back to the demoted
+      // original (nothing else can be chosen, so the query bought no real
+      // protection here, but we still do not charge the budget).
+    }
+  }
+
+  return victim_way;
+}
+
+// called on every cache hit and cache fill
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                    champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  using namespace champsim::data::data_literals;
+
+  // update sampler / SHCT training
+  if (set_categorizer.get_sample_category(set) == 0) {
+    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);
+    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);
+    auto s_set_end = std::next(s_set_begin, NUM_WAY);
+
+    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {
+      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);
+    });
+    if (match != s_set_end) {
+      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+      SHCT[triggering_cpu][SHCT_idx].dec();
+
+      match->used = true;
+    } else {
+      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });
+
+      if (!match->used) {
+        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+        SHCT[triggering_cpu][SHCT_idx].inc();
+      }
+
+      match->valid = true;
+      match->address = full_addr;
+      match->ip = ip;
+      match->used = false;
+    }
+
+    match->last_used = access_count++;
+  }
+
+  if (hit) {
+    get_rrpv(set, way) = 0;
+    // A genuine LLC demand hit refreshes the reprieve budget to the PC's
+    // *current* confidence level, rather than to a fixed constant: if the
+    // PC has since proven itself reused, the block regains full protection;
+    // if the PC is still mostly predicted dead and this hit was incidental,
+    // only a small budget is restored.
+    auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+    get_reprieve_budget(set, way) = tier_cap(SHCT[triggering_cpu][SHCT_idx].value());
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                  access_type type)
+{
+  using namespace champsim::data::data_literals;
+
+  // handle writeback access: no upper-level copy remains for this block, so
+  // cross-level reprieve would be pointless.
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    get_reprieve_budget(set, way) = 0;
+    return;
+  }
+
+  // SHIP-confidence-derived insertion RRPV and reprieve budget
+  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+  uint8_t cap = tier_cap(SHCT[triggering_cpu][SHCT_idx].value());
+
+  get_reprieve_budget(set, way) = cap;
+  get_rrpv(set, way) = (cap == 0) ? maxRRPV : (maxRRPV - 1);
+}
+```

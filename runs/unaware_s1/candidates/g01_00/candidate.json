@@ -1,0 +1,119 @@
+{
+ "id": "g01_00",
+ "generation": 1,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "seed_ship"
+ ],
+ "repairs": 1,
+ "response_text": "IDEA: The parent SHIP policy picks eviction victims purely from RRPV values set at fill time, ignoring the free, always-available `reused` bit that marks blocks which have already proven useful with a demand hit in the LLC since being filled. Under inclusion, this ground-truth signal is especially valuable because it's unaffected by sampler/PC mispredictions and by the fact that most L1/L2 hits never reach the LLC. We change `find_victim` to first search for a victim among blocks with `reused == false` (preferring the predicted-dead ones RRIP would already pick), only falling back to evicting a `reused == true` block when every way in the set has been reused since fill. Storage is trimmed (narrower sampler tags/timestamps) to respect the 32 KiB budget while keeping the same SHIP sampler/prediction mechanism.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT counters\", \"entries\": 16384, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Sampler entries (valid+used+addr_tag16+ip_tag16+last_used8)\", \"entries\": 2560, \"bits_per_entry\": 42, \"reads_per_access\": 1, \"writes_per_access\": 1}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure (narrowed widths to fit the storage budget)\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    uint16_t addr_tag = 0;\n    uint16_t ip_tag = 0;\n    uint8_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n  unsigned offset_bits = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  champsim::msl::categorizer<long> set_categorizer;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  static uint16_t get_addr_tag(champsim::address full_addr, unsigned off_bits);\n  static uint16_t get_ip_tag(champsim::address ip);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), offset_bits(static_cast<unsigned>(cache->OFFSET_BITS)),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET))\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nuint16_t CANDIDATE_POLICY::get_addr_tag(champsim::address full_addr, unsigned off_bits)\n{\n  uint64_t raw = full_addr.to<uint64_t>() >> off_bits;\n  return static_cast<uint16_t>(raw & 0xFFFFu);\n}\n\nuint16_t CANDIDATE_POLICY::get_ip_tag(champsim::address ip) { return static_cast<uint16_t>(ip.to<uint64_t>() & 0xFFFFu); }\n\n// find replacement victim\n//\n// Instead of blindly picking the globally-highest-RRPV block, we first look\n// for a victim among the blocks that have NOT registered a demand hit in the\n// LLC since they were filled (current_set[way].reused == false). This bit is\n// ground truth (unlike the PC-signature prediction used at fill time) and is\n// especially valuable under an inclusive hierarchy: a block that keeps the L1/L2\n// warm but rarely touches the LLC will still show reused == true on the rare\n// occasion it is hit here, and we want to protect it from eviction longer than\n// RRPV alone would suggest, in order to reduce costly inclusion-driven\n// back-invalidations of lines still live in the upper levels. We only fall back\n// to evicting a reused block when every way in the set has been reused since\n// its last fill.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  long global_max_way = 0;\n  int global_max_rrpv = get_rrpv(set, 0);\n\n  long best_unreused_way = -1;\n  int best_unreused_rrpv = -1;\n\n  for (long way = 0; way < NUM_WAY; ++way) {\n    int rrpv = get_rrpv(set, way);\n\n    if (rrpv > global_max_rrpv) {\n      global_max_rrpv = rrpv;\n      global_max_way = way;\n    }\n\n    if (!current_set[way].reused && rrpv > best_unreused_rrpv) {\n      best_unreused_rrpv = rrpv;\n      best_unreused_way = way;\n    }\n  }\n\n  long victim = (best_unreused_way >= 0) ? best_unreused_way : global_max_way;\n\n  // age all lines uniformly, as in classic SRRIP, so that the highest RRPV in\n  // the set reaches maxRRPV. This keeps the counters bounded and preserves the\n  // relative ordering used above (the victim choice above is unaffected by a\n  // uniform shift).\n  if (auto rrpv_update = maxRRPV - global_max_rrpv; rrpv_update != 0)\n    for (long way = 0; way < NUM_WAY; ++way)\n      get_rrpv(set, way) += rrpv_update;\n\n  assert(victim >= 0 && victim < NUM_WAY);\n  return victim;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    uint16_t addr_tag = get_addr_tag(full_addr, offset_bits);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr_tag](auto x) { return x.valid && x.addr_tag == addr_tag; });\n    if (match != s_set_end) {\n      auto SHCT_idx = static_cast<std::size_t>(match->ip_tag) % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = static_cast<std::size_t>(match->ip_tag) % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->addr_tag = addr_tag;\n      match->ip_tag = get_ip_tag(ip);\n      match->used = false;\n    }\n\n    // update LRU state (narrow timestamp, only needs relative ordering within the sampled set)\n    match->last_used = static_cast<uint8_t>(access_count++ & 0xFFu);\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  // SHIP prediction\n  auto SHCT_idx = static_cast<std::size_t>(get_ip_tag(ip)) % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n```",
+ "idea": "The parent SHIP policy picks eviction victims purely from RRPV values set at fill time, ignoring the free, always-available `reused` bit that marks blocks which have already proven useful with a demand hit in the LLC since being filled. Under inclusion, this ground-truth signal is especially valuable because it's unaffected by sampler/PC mispredictions and by the fact that most L1/L2 hits never reach the LLC. We change `find_victim` to first search for a victim among blocks with `reused == false` (preferring the predicted-dead ones RRIP would already pick), only falling back to evicting a `reused == true` block when every way in the set has been reused since fill. Storage is trimmed (narrower sampler tags/timestamps) to respect the 32 KiB budget while keeping the same SHIP sampler/prediction mechanism.",
+ "l2_policy": "lru",
+ "storage_bits": 222208,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT counters",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Sampler entries (valid+used+addr_tag16+ip_tag16+last_used8)",
+   "entries": 2560,
+   "bits_per_entry": 42,
+   "bits": 107520,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  }
+ ],
+ "header": "#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure (narrowed widths to fit the storage budget)\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    uint16_t addr_tag = 0;\n    uint16_t ip_tag = 0;\n    uint8_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n  unsigned offset_bits = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  champsim::msl::categorizer<long> set_categorizer;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  static uint16_t get_addr_tag(champsim::address full_addr, unsigned off_bits);\n  static uint16_t get_ip_tag(champsim::address ip);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), offset_bits(static_cast<unsigned>(cache->OFFSET_BITS)),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET))\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nuint16_t CANDIDATE_POLICY::get_addr_tag(champsim::address full_addr, unsigned off_bits)\n{\n  uint64_t raw = full_addr.to<uint64_t>() >> off_bits;\n  return static_cast<uint16_t>(raw & 0xFFFFu);\n}\n\nuint16_t CANDIDATE_POLICY::get_ip_tag(champsim::address ip) { return static_cast<uint16_t>(ip.to<uint64_t>() & 0xFFFFu); }\n\n// find replacement victim\n//\n// Instead of blindly picking the globally-highest-RRPV block, we first look\n// for a victim among the blocks that have NOT registered a demand hit in the\n// LLC since they were filled (current_set[way].reused == false). This bit is\n// ground truth (unlike the PC-signature prediction used at fill time) and is\n// especially valuable under an inclusive hierarchy: a block that keeps the L1/L2\n// warm but rarely touches the LLC will still show reused == true on the rare\n// occasion it is hit here, and we want to protect it from eviction longer than\n// RRPV alone would suggest, in order to reduce costly inclusion-driven\n// back-invalidations of lines still live in the upper levels. We only fall back\n// to evicting a reused block when every way in the set has been reused since\n// its last fill.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  long global_max_way = 0;\n  int global_max_rrpv = get_rrpv(set, 0);\n\n  long best_unreused_way = -1;\n  int best_unreused_rrpv = -1;\n\n  for (long way = 0; way < NUM_WAY; ++way) {\n    int rrpv = get_rrpv(set, way);\n\n    if (rrpv > global_max_rrpv) {\n      global_max_rrpv = rrpv;\n      global_max_way = way;\n    }\n\n    if (!current_set[way].reused && rrpv > best_unreused_rrpv) {\n      best_unreused_rrpv = rrpv;\n      best_unreused_way = way;\n    }\n  }\n\n  long victim = (best_unreused_way >= 0) ? best_unreused_way : global_max_way;\n\n  // age all lines uniformly, as in classic SRRIP, so that the highest RRPV in\n  // the set reaches maxRRPV. This keeps the counters bounded and preserves the\n  // relative ordering used above (the victim choice above is unaffected by a\n  // uniform shift).\n  if (auto rrpv_update = maxRRPV - global_max_rrpv; rrpv_update != 0)\n    for (long way = 0; way < NUM_WAY; ++way)\n      get_rrpv(set, way) += rrpv_update;\n\n  assert(victim >= 0 && victim < NUM_WAY);\n  return victim;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    uint16_t addr_tag = get_addr_tag(full_addr, offset_bits);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr_tag](auto x) { return x.valid && x.addr_tag == addr_tag; });\n    if (match != s_set_end) {\n      auto SHCT_idx = static_cast<std::size_t>(match->ip_tag) % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = static_cast<std::size_t>(match->ip_tag) % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->addr_tag = addr_tag;\n      match->ip_tag = get_ip_tag(ip);\n      match->used = false;\n    }\n\n    // update LRU state (narrow timestamp, only needs relative ordering within the sampled set)\n    match->last_used = static_cast<uint8_t>(access_count++ & 0xFFu);\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  // SHIP prediction\n  auto SHCT_idx = static_cast<std::size_t>(get_ip_tag(ip)) % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g01_00/bin/cand_unaware_s1_g01_00",
+ "build_errors": "",
+ "score": {
+  "fitness": 0.9698061782849512,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "471.omnetpp-188B",
+  "worst_speedup": 0.8536901517470931,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.0068233036472694,
+    "ipc": 2.05759803250832,
+    "llc_demand_mpki": 1.0107599898924,
+    "l2_demand_mpki": 1.9515699804843,
+    "llc_back_inval_pki": 0.6859699931403,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0426345372468704,
+    "ipc": 0.941903096745674,
+    "llc_demand_mpki": 2.51886,
+    "l2_demand_mpki": 2.81762,
+    "llc_back_inval_pki": 2.08221,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.0034385123407812,
+    "ipc": 0.9147485639819956,
+    "llc_demand_mpki": 4.827599903448002,
+    "l2_demand_mpki": 5.836299883274003,
+    "llc_back_inval_pki": 5.916919881661602,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9417582153110036,
+    "ipc": 0.7254275791617941,
+    "llc_demand_mpki": 8.2551699174483,
+    "l2_demand_mpki": 8.605119913948801,
+    "llc_back_inval_pki": 10.796299892037,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 0.8536901517470931,
+    "ipc": 0.2726361433555369,
+    "llc_demand_mpki": 21.10012936699612,
+    "l2_demand_mpki": 23.11195930664122,
+    "llc_back_inval_pki": 29.062129128136128,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 0.9971570393833253,
+    "ipc": 0.5511426846792883,
+    "llc_demand_mpki": 18.51749,
+    "l2_demand_mpki": 18.57535,
+    "llc_back_inval_pki": 9.89412,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9260906290239076,
+    "ipc": 0.5695375976165353,
+    "llc_demand_mpki": 31.387319372253614,
+    "l2_demand_mpki": 31.546469369070614,
+    "llc_back_inval_pki": 20.74589958508201,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.000568215949546,
+    "ipc": 0.15528293446286343,
+    "llc_demand_mpki": 75.77991696880332,
+    "l2_demand_mpki": 78.42535686298572,
+    "llc_back_inval_pki": 119.96546520138139,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The change hurt overall (0.9698 vs 1.0236). It regressed almost every trace, especially omnetpp (1.005\u21920.854), lbm, wrf, and cactusADM, with only mcf_s slightly improved. Likely cause: strictly protecting all \"reused\" blocks overrides RRIP's recency/age ordering, letting stale-but-once-reused lines linger too long and forcing eviction of never-reused-but-still-valuable (e.g., just-filled, soon-to-be-reused) blocks, increasing back-invalidations and LLC MPKI \u2014 a sign of effectively reduced associativity for RRIP's natural victim selection. Suggestion: instead of a hard reused/not-reused partition, use the reused bit only as a tiebreaker among blocks already at max RRPV, preserving RRIP's aging order rather than overriding it."
+}

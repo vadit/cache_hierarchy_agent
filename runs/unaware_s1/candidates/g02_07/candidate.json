@@ -1,0 +1,127 @@
+{
+ "id": "g02_07",
+ "generation": 2,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "g01_02"
+ ],
+ "repairs": 1,
+ "response_text": "IDEA: Make the reused-based tie-break adaptive via set-dueling instead of always-on: two small groups of leader sets permanently use the \"protect-reused\" tie-break or plain-SRRIP victim selection, a 10-bit PSEL counter tracks which policy yields fewer LLC misses, and all other (follower) sets dynamically pick whichever policy currently wins. This recovers the roms_s-style regression (where protecting reused blocks hurts) while keeping the gains on cactusADM/mcf/wrf-like traces, at a tiny extra storage cost. Storage trimmed (smaller SHCT table) to fit the 32 KiB budget.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT signature table\", \"entries\": 16000, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 0.1},\n  {\"name\": \"Sampler (SHiP sampler table)\", \"entries\": 2048, \"bits_per_entry\": 72, \"reads_per_access\": 0.05, \"writes_per_access\": 0.05},\n  {\"name\": \"PSEL set-dueling counter\", \"entries\": 1, \"bits_per_entry\": 10, \"reads_per_access\": 1, \"writes_per_access\": 0.02}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_SHIP_DUEL_H\n#define REPLACEMENT_SHIP_DUEL_H\n\n#include <array>\n#include <vector>\n#include <cstdint>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16000;\n  static constexpr unsigned SHCT_PRIME = 15991;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // PSEL set-dueling for the reused-tiebreak policy\n  static constexpr int PSEL_BITS = 10;\n  static constexpr int PSEL_MAX = (1 << PSEL_BITS) - 1;\n  static constexpr int PSEL_MID = 1 << (PSEL_BITS - 1);\n  static constexpr long LEADER_MODULUS = 64;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n  int PSEL = PSEL_MID;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  // look for the maxRRPV line (standard SRRIP aging step)\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto end = std::next(begin, NUM_WAY);\n\n  auto victim = std::max_element(begin, end);\n  if (auto rrpv_update = maxRRPV - *victim; rrpv_update != 0)\n    for (auto it = begin; it != end; ++it)\n      *it += rrpv_update;\n\n  // Determine which tie-break policy this set should use:\n  //   mod == 0           -> leader set A: always use reused-based tie-break\n  //   mod == LEADER_MODULUS/2 -> leader set B: always use plain-SRRIP (no tiebreak)\n  //   otherwise           -> follower: choose based on PSEL\n  long mod = set % LEADER_MODULUS;\n  bool use_reused_tiebreak;\n  if (mod == 0) {\n    use_reused_tiebreak = true;\n  } else if (mod == LEADER_MODULUS / 2) {\n    use_reused_tiebreak = false;\n  } else {\n    use_reused_tiebreak = (PSEL >= PSEL_MID);\n  }\n\n  long best_way = -1;\n  if (use_reused_tiebreak) {\n    // Among ways tied at maxRRPV, prefer to evict a never-reused way over a\n    // previously-reused one, to protect blocks likely still cached in L2/L1.\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (*std::next(begin, w) == maxRRPV) {\n        if (best_way == -1)\n          best_way = w;\n        if (!current_set[w].reused) {\n          best_way = w;\n          break;\n        }\n      }\n    }\n  } else {\n    // Plain SRRIP: evict the first way found at maxRRPV.\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (*std::next(begin, w) == maxRRPV) {\n        best_way = w;\n        break;\n      }\n    }\n  }\n\n  assert(best_way >= 0);\n  assert(best_way < NUM_WAY);\n\n  // Update PSEL based on leader-set outcome: if the chosen victim way had\n  // been reused (i.e., we are about to cause a back-invalidation of a block\n  // that was actively used), charge a penalty to that leader group's counter.\n  // This approximates the harm of incorrect victim choice without requiring\n  // additional per-access miss tracking.\n  if (mod == 0) {\n    // leader A (reused-tiebreak): penalize if we still had to evict a reused block\n    if (current_set[best_way].reused && PSEL < PSEL_MAX)\n      PSEL++;\n    else if (!current_set[best_way].reused && PSEL > 0)\n      PSEL--;\n  } else if (mod == LEADER_MODULUS / 2) {\n    // leader B (plain SRRIP): penalize if it evicted a reused block (which\n    // the reused-tiebreak policy would have avoided)\n    if (current_set[best_way].reused && PSEL > 0)\n      PSEL--;\n    else if (!current_set[best_way].reused && PSEL < PSEL_MAX)\n      PSEL++;\n  }\n\n  return best_way;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n```",
+ "idea": "Make the reused-based tie-break adaptive via set-dueling instead of always-on: two small groups of leader sets permanently use the \"protect-reused\" tie-break or plain-SRRIP victim selection, a 10-bit PSEL counter tracks which policy yields fewer LLC misses, and all other (follower) sets dynamically pick whichever policy currently wins. This recovers the roms_s-style regression (where protecting reused blocks hurts) while keeping the gains on cactusADM/mcf/wrf-like traces, at a tiny extra storage cost. Storage trimmed (smaller SHCT table) to fit the 32 KiB budget.",
+ "l2_policy": "lru",
+ "storage_bits": 261002,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT signature table",
+   "entries": 16000,
+   "bits_per_entry": 3,
+   "bits": 48000,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.1
+  },
+  {
+   "name": "Sampler (SHiP sampler table)",
+   "entries": 2048,
+   "bits_per_entry": 72,
+   "bits": 147456,
+   "reads_per_access": 0.05,
+   "writes_per_access": 0.05
+  },
+  {
+   "name": "PSEL set-dueling counter",
+   "entries": 1,
+   "bits_per_entry": 10,
+   "bits": 10,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.02
+  }
+ ],
+ "header": "#ifndef REPLACEMENT_SHIP_DUEL_H\n#define REPLACEMENT_SHIP_DUEL_H\n\n#include <array>\n#include <vector>\n#include <cstdint>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16000;\n  static constexpr unsigned SHCT_PRIME = 15991;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // PSEL set-dueling for the reused-tiebreak policy\n  static constexpr int PSEL_BITS = 10;\n  static constexpr int PSEL_MAX = (1 << PSEL_BITS) - 1;\n  static constexpr int PSEL_MID = 1 << (PSEL_BITS - 1);\n  static constexpr long LEADER_MODULUS = 64;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n  int PSEL = PSEL_MID;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  // look for the maxRRPV line (standard SRRIP aging step)\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto end = std::next(begin, NUM_WAY);\n\n  auto victim = std::max_element(begin, end);\n  if (auto rrpv_update = maxRRPV - *victim; rrpv_update != 0)\n    for (auto it = begin; it != end; ++it)\n      *it += rrpv_update;\n\n  // Determine which tie-break policy this set should use:\n  //   mod == 0           -> leader set A: always use reused-based tie-break\n  //   mod == LEADER_MODULUS/2 -> leader set B: always use plain-SRRIP (no tiebreak)\n  //   otherwise           -> follower: choose based on PSEL\n  long mod = set % LEADER_MODULUS;\n  bool use_reused_tiebreak;\n  if (mod == 0) {\n    use_reused_tiebreak = true;\n  } else if (mod == LEADER_MODULUS / 2) {\n    use_reused_tiebreak = false;\n  } else {\n    use_reused_tiebreak = (PSEL >= PSEL_MID);\n  }\n\n  long best_way = -1;\n  if (use_reused_tiebreak) {\n    // Among ways tied at maxRRPV, prefer to evict a never-reused way over a\n    // previously-reused one, to protect blocks likely still cached in L2/L1.\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (*std::next(begin, w) == maxRRPV) {\n        if (best_way == -1)\n          best_way = w;\n        if (!current_set[w].reused) {\n          best_way = w;\n          break;\n        }\n      }\n    }\n  } else {\n    // Plain SRRIP: evict the first way found at maxRRPV.\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (*std::next(begin, w) == maxRRPV) {\n        best_way = w;\n        break;\n      }\n    }\n  }\n\n  assert(best_way >= 0);\n  assert(best_way < NUM_WAY);\n\n  // Update PSEL based on leader-set outcome: if the chosen victim way had\n  // been reused (i.e., we are about to cause a back-invalidation of a block\n  // that was actively used), charge a penalty to that leader group's counter.\n  // This approximates the harm of incorrect victim choice without requiring\n  // additional per-access miss tracking.\n  if (mod == 0) {\n    // leader A (reused-tiebreak): penalize if we still had to evict a reused block\n    if (current_set[best_way].reused && PSEL < PSEL_MAX)\n      PSEL++;\n    else if (!current_set[best_way].reused && PSEL > 0)\n      PSEL--;\n  } else if (mod == LEADER_MODULUS / 2) {\n    // leader B (plain SRRIP): penalize if it evicted a reused block (which\n    // the reused-tiebreak policy would have avoided)\n    if (current_set[best_way].reused && PSEL > 0)\n      PSEL--;\n    else if (!current_set[best_way].reused && PSEL < PSEL_MAX)\n      PSEL++;\n  }\n\n  return best_way;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g02_07/bin/cand_unaware_s1_g02_07",
+ "build_errors": "",
+ "score": {
+  "fitness": 1.0227815392580661,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "481.wrf-1281B",
+  "worst_speedup": 0.9942128253847621,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.022380838200642,
+    "ipc": 2.089392243440604,
+    "llc_demand_mpki": 0.9762999902370001,
+    "l2_demand_mpki": 1.9694499803055001,
+    "llc_back_inval_pki": 0.12425999875740001,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0802205493351613,
+    "ipc": 0.9758578334396677,
+    "llc_demand_mpki": 2.3422,
+    "l2_demand_mpki": 2.81181,
+    "llc_back_inval_pki": 2.57469,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.053499252998021,
+    "ipc": 0.9603846344186995,
+    "llc_demand_mpki": 4.553829863385104,
+    "l2_demand_mpki": 5.270409841887705,
+    "llc_back_inval_pki": 4.443379866698604,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9942128253847621,
+    "ipc": 0.7658328765969923,
+    "llc_demand_mpki": 7.428159925718401,
+    "l2_demand_mpki": 7.567959924320401,
+    "llc_back_inval_pki": 6.565829934341701,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 1.0059730501532829,
+    "ipc": 0.3212695052790634,
+    "llc_demand_mpki": 16.704299498871016,
+    "l2_demand_mpki": 21.42815935715522,
+    "llc_back_inval_pki": 10.69021967929341,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.0286672403121648,
+    "ipc": 0.5685588147859809,
+    "llc_demand_mpki": 18.08102927675883,
+    "l2_demand_mpki": 18.57809925687603,
+    "llc_back_inval_pki": 20.16823919327043,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9949406904940807,
+    "ipc": 0.6118797803106881,
+    "llc_demand_mpki": 28.469839430603212,
+    "l2_demand_mpki": 28.634069427318614,
+    "llc_back_inval_pki": 15.165519696689607,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.0054624765213007,
+    "ipc": 0.156042498010349,
+    "llc_demand_mpki": 73.26726706930931,
+    "l2_demand_mpki": 83.91389664344413,
+    "llc_back_inval_pki": 34.80093860796246,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The set-dueling change mostly hurt: fitness dropped from 1.0283 to 1.0228. It helped slightly on roms_s (1.076\u21921.080) and omnetpp (1.002\u21921.006), as intended, but cactusADM regressed sharply (1.107\u21921.053), and mcf_s also slipped (1.008\u21921.005). Likely cause: the shrunk SHCT (to fit storage) hurt SHIP's base prediction accuracy on cactusADM/mcf, and/or leader-set sampling was too small/mistuned to capture cactusADM's behavior, outweighing the benefit of adaptivity. Suggestion: keep SHCT size fixed and instead trim PSEL/leader-set overhead, or increase cactusADM-representative leader sets so PSEL converges toward always-protect for that trace."
+}

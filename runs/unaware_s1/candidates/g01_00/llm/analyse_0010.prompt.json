@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g01_00, fitness 0.9698. Idea: The parent SHIP policy picks eviction victims purely from RRPV values set at fill time, ignoring the free, always-available `reused` bit that marks blocks which have already proven useful with a demand hit in the LLC since being filled. Under inclusion, this ground-truth signal is especially valuable because it's unaffected by sampler/PC mispredictions and by the fact that most L1/L2 hits never reach the LLC. We change `find_victim` to first search for a victim among blocks with `reused == false` (preferring the predicted-dead ones RRIP would already pick), only falling back to evicting a `reused == true` block when every way in the set has been reused since fill. Storage is trimmed (narrower sampler tags/timestamps) to respect the 32 KiB budget while keeping the same SHIP sampler/prediction mechanism.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 1.007 | 1.01 | 0.69 |\n| 654.roms_s-1613B | 1.083 | 1.043 | 2.52 | 2.08 |\n| 436.cactusADM-1804B | 1.071 | 1.003 | 4.83 | 5.92 |\n| 481.wrf-1281B | 0.992 | 0.942 | 8.26 | 10.80 |\n| 471.omnetpp-188B | 1.005 | 0.854 | 21.10 | 29.06 |\n| 433.milc-337B | 1.029 | 0.997 | 18.52 | 9.89 |\n| 470.lbm-1274B | 0.995 | 0.926 | 31.39 | 20.75 |\n| 605.mcf_s-1644B | 0.997 | 1.001 | 75.78 | 119.97 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

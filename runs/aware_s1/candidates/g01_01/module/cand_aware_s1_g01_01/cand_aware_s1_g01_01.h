@@ -1,41 +1,66 @@
 #ifndef CAND_AWARE_S1_G01_01_H
 #define CAND_AWARE_S1_G01_01_H
 
-#include <cstdint>
+#include <array>
 #include <vector>
 
 #include "cache.h"
 #include "modules.h"
+#include "msl/bits.h"
+#include "msl/fwcounter.h"
 #include "hierarchy_view.h"
 
-class cand_aware_s1_g01_01 : public champsim::modules::replacement
-{
-  static constexpr uint8_t RRPV_MAX = 3;
-  static constexpr uint8_t RRPV_INSERT_DEMAND = 2; // RRPV_MAX - 1
-  static constexpr uint8_t RRPV_INSERT_PREFETCH = 3; // RRPV_MAX
-
-  const long NUM_SET;
-  const long NUM_WAY;
-
-  std::vector<uint8_t> rrpv; // NUM_SET * NUM_WAY, values 0..3
-
-  champsim::hierarchy_view view;
-
-  std::size_t idx(long set, long way) const
-  {
-    return static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
-  }
+struct cand_aware_s1_g01_01 : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
 
 public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SHCT_SIZE = 16384;
+  static constexpr unsigned SHCT_PRIME = 16381;
+  static constexpr unsigned SHCT_MAX = 7;
+
+  // Fixed number of sampled sets for the SHIP training table (kept small to
+  // stay within the storage budget).
+  static constexpr long SAMPLE_SETS = 64;
+
+  // sampler structure
+  class SAMPLER_class
+  {
+  public:
+    bool valid = false;
+    bool used = false;
+    champsim::address address{};
+    champsim::address ip{};
+    uint64_t last_used = 0;
+  };
+
+  long NUM_SET, NUM_WAY;
+  long sample_rate; // one set out of every `sample_rate` sets is sampled
+  uint64_t access_count = 0;
+
+  // sampler
+  std::vector<SAMPLER_class> sampler;
+  std::vector<int> rrpv_values;
+  champsim::data::bits sampler_tag_bits;
+
+  // cross-level view (read-only, used to protect still-active upper-level blocks)
+  champsim::hierarchy_view view;
+
+  // prediction table structure
+  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;
+
   explicit cand_aware_s1_g01_01(CACHE* cache);
 
-  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
-                    champsim::address ip, champsim::address full_addr, access_type type);
-  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
-                                 champsim::address victim_addr, access_type type, uint8_t hit);
-  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
-                               champsim::address victim_addr, access_type type);
-  void replacement_final_stats();
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+
+  // use this function to print out your own stats at the end of simulation
+  // void replacement_final_stats() {}
 };
 
-#endif // CAND_AWARE_S1_G01_01_H
+#endif

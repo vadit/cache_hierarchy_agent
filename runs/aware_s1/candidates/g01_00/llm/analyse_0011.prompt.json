@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g01_00, fitness 1.0191. Idea: The parent SHIP policy ignores the fact that the LLC is inclusive: evicting a block that the L1/L2 are still actively re-referencing forces a back-invalidation that removes useful data from the upper levels too (parent's own data shows 6-35 back-invalidations PKI on wrf/lbm/milc/mcf, the exact traces where parent gains least). We add a cheap check in find_victim: before finalizing the SRRIP/SHIP-selected victim, query the upper-level view for that candidate; if it is both resident and has been re-referenced in L1/L2, give it one more chance (reset its RRPV like a hit) and fall back to the next-highest-RRPV candidate instead, bounding the extra cost to at most one additional query per eviction. This should reduce costly back-invalidations on streaming/thrashing workloads (mcf, lbm, milc, wrf) without hurting traces where upper-level reuse is rare.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 1.024 | 0.97 | 0.11 |\n| 654.roms_s-1613B | 1.083 | 1.041 | 2.57 | 2.14 |\n| 436.cactusADM-1804B | 1.071 | 1.059 | 4.44 | 2.90 |\n| 481.wrf-1281B | 0.992 | 0.995 | 7.35 | 3.65 |\n| 471.omnetpp-188B | 1.005 | 1.009 | 16.67 | 9.29 |\n| 433.milc-337B | 1.029 | 1.022 | 18.23 | 19.60 |\n| 470.lbm-1274B | 0.995 | 0.990 | 28.71 | 10.92 |\n| 605.mcf_s-1644B | 0.997 | 1.016 | 73.35 | 28.79 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

@@ -1,0 +1,3 @@
+The change hurt overall (0.9946 vs 1.0283). It helped only on 605.mcf (1.008→1.116), but hurt almost everywhere else, especially 470.lbm (0.995→0.842), 471.omnetpp (1.002→0.910), and 481.wrf. The likely cause is the "decayed recent_reuse" bit plus the shrunken 64-set truncated-tag sampler: continuous decay erases reuse evidence too quickly on scan/streaming-heavy workloads (lbm, omnetpp, wrf), causing high back-invalidations PKI and mispredicted victims, while mcf benefits because its reuse is genuinely short-lived.
+
+Suggestion: keep the original sticky hardware reused bit (or make decay rate configurable per-set based on observed back-invalidation rate) rather than a fixed global decay sweep.

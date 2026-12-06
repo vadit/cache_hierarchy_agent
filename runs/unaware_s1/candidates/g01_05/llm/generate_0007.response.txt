@@ -1,0 +1,173 @@
+IDEA: Replace plain LRU with a SHiP-lite SRRIP: a PC-signature table predicts whether a newly-fetched block will be reused, giving it a near (RRPV=0) or distant (RRPV=3) insertion, with the table trained at eviction time from the actual outcome. Crucially, victim selection in find_victim is reused-aware: it first tries to evict a max-RRPV block whose hardware `reused` bit is false (i.e. never got an LLC demand hit), only falling back to a reused block if none exists, and aging all RRPVs when no max-RRPV victim is found. This directly targets the inclusive-LLC pathology where blocks that keep hitting in L1/L2 (and hence show no further LLC hits after the first) look dead to the LLC but are actually highly valuable — protecting them cuts back-invalidations that stall the L2/L1, especially helping mcf, omnetpp and milc where the baseline already shows nonzero back-invalidation rates.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Signature per block", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHiP outcome counter table", "entries": 32, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.3}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <vector>
+#include <cstdint>
+
+#include "cache.h"
+#include "modules.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+  long NUM_SET;
+  long NUM_WAY;
+
+  static constexpr int MAX_RRPV = 3;
+  static constexpr int SIG_BITS = 5;
+  static constexpr int SIG_TABLE_SIZE = 1 << SIG_BITS; // 32
+  static constexpr int CTR_MAX = 7;                    // 3-bit counter
+  static constexpr int CTR_INIT = 3;                   // weakly not-reused
+  static constexpr int CTR_THRESHOLD = 4;               // predict reused if >= this
+
+  std::vector<uint8_t> rrpv;      // per block, 2 bits logically
+  std::vector<uint8_t> sig;       // per block, 5 bits logically
+  std::vector<uint8_t> ship_table; // SIG_TABLE_SIZE entries, 3 bits logically
+
+  uint32_t compute_sig(champsim::address ip) const;
+
+public:
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                    champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                               access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                 access_type type, uint8_t hit);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), static_cast<uint8_t>(MAX_RRPV)),
+      sig(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), 0),
+      ship_table(static_cast<std::size_t>(SIG_TABLE_SIZE), static_cast<uint8_t>(CTR_INIT))
+{
+}
+
+uint32_t CANDIDATE_POLICY::compute_sig(champsim::address ip) const
+{
+  uint64_t raw = ip.to<uint64_t>();
+  uint64_t h = (raw >> 2) ^ (raw >> 7) ^ (raw >> 13);
+  return static_cast<uint32_t>(h & (SIG_TABLE_SIZE - 1));
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                                    champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  auto base = static_cast<std::size_t>(set * NUM_WAY);
+
+  for (;;) {
+    // First pass: prefer a max-RRPV block that was NOT reused (looks truly dead)
+    for (long way = 0; way < NUM_WAY; ++way) {
+      std::size_t idx = base + static_cast<std::size_t>(way);
+      if (rrpv[idx] == MAX_RRPV && !current_set[way].reused) {
+        // Train SHiP table: this block was not reused -> reinforce "not reused" prediction
+        uint32_t s = sig[idx];
+        if (ship_table[s] > 0)
+          ship_table[s]--;
+        return way;
+      }
+    }
+    // Second pass: fall back to a max-RRPV block even if it was reused
+    // (it's still the oldest candidate, but we treat it as a weaker negative signal)
+    for (long way = 0; way < NUM_WAY; ++way) {
+      std::size_t idx = base + static_cast<std::size_t>(way);
+      if (rrpv[idx] == MAX_RRPV) {
+        uint32_t s = sig[idx];
+        if (current_set[way].reused) {
+          if (ship_table[s] < CTR_MAX)
+            ship_table[s]++;
+        } else {
+          if (ship_table[s] > 0)
+            ship_table[s]--;
+        }
+        return way;
+      }
+    }
+    // No block at MAX_RRPV yet: age everyone and retry
+    for (long way = 0; way < NUM_WAY; ++way) {
+      std::size_t idx = base + static_cast<std::size_t>(way);
+      if (rrpv[idx] < MAX_RRPV)
+        rrpv[idx]++;
+    }
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)victim_addr;
+
+  std::size_t idx = static_cast<std::size_t>(set * NUM_WAY + way);
+
+  uint32_t s = compute_sig(ip);
+  sig[idx] = static_cast<uint8_t>(s);
+
+  if (access_type{type} == access_type::WRITE) {
+    // writeback fill: neutral insertion, don't use prediction
+    rrpv[idx] = MAX_RRPV - 1;
+    return;
+  }
+
+  if (ship_table[s] >= CTR_THRESHOLD) {
+    // predicted reused: insert near MRU
+    rrpv[idx] = 0;
+  } else {
+    // predicted not reused: insert at distant RRPV
+    rrpv[idx] = MAX_RRPV;
+  }
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)ip;
+  (void)victim_addr;
+
+  if (way >= NUM_WAY) {
+    // This was a miss notification only (block not yet in cache); nothing to index.
+    return;
+  }
+
+  std::size_t idx = static_cast<std::size_t>(set * NUM_WAY + way);
+
+  if (hit && access_type{type} != access_type::WRITE) {
+    rrpv[idx] = 0;
+  }
+}
+```

@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: g03_05, fitness 1.0236. Idea: Replace the parent's noisy, heuristic PSEL training (which inferred \"harm\" from the victim's `reused` bit at eviction time) with classic, accurate set-dueling: PSEL is now trained directly from real LLC hit/miss outcomes on the two leader-set groups, exactly as DRRIP-style dueling intends. This removes bias from using a single eviction decision as a miss proxy and should let PSEL converge correctly (e.g. toward always-protect-reused on cactusADM/mcf) while still adapting away from it on roms_s, recovering the regression the parent introduced.\nNew: g04_03, fitness 1.0084. Idea: Keep the sticky-hysteresis PSEL set-dueling between reused-tiebreak SRRIP and plain SRRIP exactly as before, but shrink the SHIP-style sampler entries to compact 16-bit partial address/ip tags plus an 8-bit recency counter instead of full addresses/ip/timestamps, which cuts the dominant storage cost while preserving the same prediction logic and duel mechanism.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.021 | 1.020 | 0.99 | 0.22 |\n| 654.roms_s-1613B | 1.075 | 1.013 | 2.72 | 0.62 |\n| 436.cactusADM-1804B | 1.069 | 1.035 | 4.75 | 0.66 |\n| 481.wrf-1281B | 0.993 | 0.997 | 7.35 | 2.19 |\n| 471.omnetpp-188B | 1.002 | 1.001 | 16.85 | 2.29 |\n| 433.milc-337B | 1.029 | 0.994 | 18.55 | 2.06 |\n| 470.lbm-1274B | 0.995 | 0.995 | 28.45 | 5.00 |\n| 605.mcf_s-1644B | 1.008 | 1.013 | 73.52 | 18.75 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

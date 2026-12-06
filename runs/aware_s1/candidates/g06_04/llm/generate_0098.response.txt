@@ -1,0 +1,241 @@
+IDEA: Replace the single-bit SHiP "predicted-dead" tag with a 2-bit confidence state derived directly from the SHCT saturating counter: counters at the max value are "confirmed dead" (no reprieve ever), counters one below max are "borderline" (get exactly one cross-level reprieve, then are permanently marked dead), and all other counters remain "live" (unconditional reprieve as in the parent). This stops mcf/lbm/wrf blocks whose SHCT value is ambiguous (near but not at saturation) from being misclassified as fully live and endlessly rescued, while still giving them one chance to prove upstream reuse before being sacrificed for good; confirmed-dead streaming blocks are never rescued, matching the parent's win on milc/roms_s/cactusADM.
+
+L2_POLICY: lru
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "DOA confidence state per block (live/borderline/dead)", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "SHCT 2-bit saturating outcome counter, PC-indexed", "entries": 16384, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "SHiP-lite sampler entry (valid, used, tag, ip, recency)", "entries": 1024, "bits_per_entry": 92, "reads_per_access": 0.03, "writes_per_access": 0.03}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/bits.h"
+#include "msl/stat_methods.h"
+#include "hierarchy_view.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
+  uint8_t get_doa(long set, long way);
+  void set_doa(long set, long way, uint8_t v);
+
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SHCT_SIZE = 16384;
+  static constexpr unsigned SHCT_PRIME = 16381;
+  static constexpr uint8_t SHCT_MAX = 3; // 2-bit saturating counter (0..3)
+
+  // Per-block "dead-on-arrival" confidence state, derived from the SHCT
+  // counter value at fill time. Used to gate the inclusion-aware eviction
+  // reprieve:
+  //   DOA_LIVE       -> SHCT predicts reuse; unconditional reprieve, as in
+  //                     the parent policy.
+  //   DOA_BORDERLINE -> SHCT is one step short of fully "dead"; ambiguous,
+  //                     so grant exactly one reprieve, then treat as dead.
+  //   DOA_DEAD       -> SHCT counter saturated; never reprieve (this is
+  //                     what protects streaming/thrashing traces).
+  static constexpr uint8_t DOA_LIVE = 0;
+  static constexpr uint8_t DOA_BORDERLINE = 1;
+  static constexpr uint8_t DOA_DEAD = 3;
+
+  class SAMPLER_class
+  {
+  public:
+    bool valid = false;
+    bool used = false;
+    champsim::address address{};
+    champsim::address ip{};
+    uint64_t last_used = 0;
+  };
+
+  long NUM_SET, NUM_WAY;
+  uint64_t access_count = 0;
+
+  std::vector<SAMPLER_class> sampler;
+  std::vector<int> rrpv_values;
+  // per-block 2-bit DOA confidence state (see DOA_* constants above)
+  std::vector<uint8_t> doa_state;
+  champsim::msl::categorizer<long> set_categorizer;
+  champsim::data::bits sampler_tag_bits;
+
+  // per-cpu, per-PC 2-bit saturating SHiP-lite outcome counter
+  std::vector<std::array<uint8_t, SHCT_SIZE>> SHCT;
+
+  // read-only view into the upper levels of the hierarchy (L1/L2), used to
+  // protect blocks that are still actively used upstream.
+  champsim::hierarchy_view view;
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+#include "champsim.h"
+
+// initialize replacement state
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      doa_state(static_cast<std::size_t>(NUM_SET * NUM_WAY), DOA_LIVE),
+      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),
+      sampler_tag_bits(cache->OFFSET_BITS), view(cache)
+{
+  SHCT.resize(NUM_CPUS);
+  for (auto& table : SHCT)
+    table.fill(0);
+}
+
+int& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+uint8_t CANDIDATE_POLICY::get_doa(long set, long way) { return doa_state.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+void CANDIDATE_POLICY::set_doa(long set, long way, uint8_t v) { doa_state.at(static_cast<std::size_t>(set * NUM_WAY + way)) = v; }
+
+// find replacement victim
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                       champsim::address full_addr, access_type type)
+{
+  // look for the maxRRPV line
+  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  auto end = std::next(begin, NUM_WAY);
+
+  auto victim = std::max_element(begin, end);
+  if (auto rrpv_update = maxRRPV - *victim; rrpv_update != 0)
+    for (auto it = begin; it != end; ++it)
+      *it += rrpv_update;
+
+  long way = std::distance(begin, victim);
+
+  // Inclusion-aware protection, gated by SHiP confidence: confirmed-dead
+  // blocks (SHCT saturated) are never rescued, so streaming traces are not
+  // hurt. Borderline blocks (SHCT one step short of saturation) get exactly
+  // one reprieve and are then permanently marked dead, preventing endless
+  // rescue of lines the upper levels merely touch lightly without real
+  // reuse. Fully live blocks keep the parent's unconditional reprieve.
+  uint8_t state = get_doa(set, way);
+  if (state != DOA_DEAD) {
+    champsim::address victim_block_addr = current_set[way].address;
+    if (view.upper_resident(victim_block_addr) && view.upper_rereferenced(victim_block_addr)) {
+      *victim = 0; // reset priority, as if it had just been hit
+      auto victim2 = std::max_element(begin, end);
+      way = std::distance(begin, victim2);
+
+      if (state == DOA_BORDERLINE)
+        set_doa(set, way, DOA_DEAD);
+    }
+  }
+
+  assert(way >= 0 && way < NUM_WAY);
+  return way;
+}
+
+// called on every cache hit and cache fill
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                    champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  using namespace champsim::data::data_literals;
+
+  // update sampler
+  if (set_categorizer.get_sample_category(set) == 0) {
+    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);
+    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);
+    auto s_set_end = std::next(s_set_begin, NUM_WAY);
+
+    // check hit
+    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {
+      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);
+    });
+    if (match != s_set_end) {
+      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+      if (SHCT[triggering_cpu][SHCT_idx] > 0)
+        SHCT[triggering_cpu][SHCT_idx]--;
+
+      match->used = true;
+    } else {
+      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });
+
+      if (!match->used) {
+        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+        if (SHCT[triggering_cpu][SHCT_idx] < SHCT_MAX)
+          SHCT[triggering_cpu][SHCT_idx]++;
+      }
+
+      match->valid = true;
+      match->address = full_addr;
+      match->ip = ip;
+      match->used = false;
+    }
+
+    // update LRU state
+    match->last_used = access_count++;
+  }
+
+  if (hit)
+    get_rrpv(set, way) = 0;
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                  access_type type)
+{
+  // handle writeback access
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    set_doa(set, way, DOA_LIVE);
+    return;
+  }
+
+  using namespace champsim::data::data_literals;
+  // SHIP prediction
+  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+  uint8_t counter = SHCT[triggering_cpu][SHCT_idx];
+
+  uint8_t state;
+  int insert_rrpv;
+  if (counter == SHCT_MAX) {
+    // confidently predicted dead: insert at max RRPV, never reprieve
+    state = DOA_DEAD;
+    insert_rrpv = maxRRPV;
+  } else if (counter == SHCT_MAX - 1) {
+    // ambiguous: treat like dead for insertion, but allow exactly one
+    // cross-level reprieve before it is permanently marked dead
+    state = DOA_BORDERLINE;
+    insert_rrpv = maxRRPV;
+  } else {
+    // confidently predicted live
+    state = DOA_LIVE;
+    insert_rrpv = maxRRPV - 1;
+  }
+
+  get_rrpv(set, way) = insert_rrpv;
+  set_doa(set, way, state);
+}
+```

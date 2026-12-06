@@ -1,0 +1,112 @@
+{
+ "id": "seed_ship",
+ "generation": 0,
+ "status": "evaluated",
+ "seed_of": "ship",
+ "baseline_config": "bl19_incl_l2lru512k_llcship",
+ "idea": "The repository ship policy (baseline bl19_incl_l2lru512k_llcship).",
+ "l2_policy": "lru",
+ "header": "#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  // look for the maxRRPV line\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto end = std::next(begin, NUM_WAY);\n\n  auto victim = std::max_element(begin, end);\n  if (auto rrpv_update = maxRRPV - *victim; rrpv_update != 0)\n    for (auto it = begin; it != end; ++it)\n      *it += rrpv_update;\n\n  assert(begin <= victim);\n  assert(victim < end);\n  return std::distance(begin, victim);\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n",
+ "score": {
+  "fitness": 1.0236493287198005,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "481.wrf-1281B",
+  "worst_speedup": 0.9918646484858067,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.0218849569333477,
+    "ipc": 2.088378833921529,
+    "llc_demand_mpki": 0.9784899902151001,
+    "l2_demand_mpki": 1.9701999802980001,
+    "llc_back_inval_pki": 0.12177999878220001,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.082691922813719,
+    "ipc": 0.978090441558343,
+    "llc_demand_mpki": 2.33129,
+    "l2_demand_mpki": 2.81185,
+    "llc_back_inval_pki": 2.57153,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.0713097222472616,
+    "ipc": 0.9766209069647699,
+    "llc_demand_mpki": 4.474729910505402,
+    "l2_demand_mpki": 5.252999894940002,
+    "llc_back_inval_pki": 4.212559915748802,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9918646484858067,
+    "ipc": 0.7640240978090204,
+    "llc_demand_mpki": 7.43755,
+    "l2_demand_mpki": 7.56523,
+    "llc_back_inval_pki": 6.63084,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 1.0047925562855473,
+    "ipc": 0.3208925004668424,
+    "llc_demand_mpki": 16.718589498442316,
+    "l2_demand_mpki": 21.43823935685282,
+    "llc_back_inval_pki": 10.69535967913921,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.0288535746636884,
+    "ipc": 0.5686618043961331,
+    "llc_demand_mpki": 18.081699276732028,
+    "l2_demand_mpki": 18.57807925687683,
+    "llc_back_inval_pki": 20.16966919321323,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9950392136889492,
+    "ipc": 0.6119403712096307,
+    "llc_demand_mpki": 28.478489430430212,
+    "l2_demand_mpki": 28.644339427113213,
+    "llc_back_inval_pki": 15.235229695295407,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 0.9969310232914926,
+    "ipc": 0.15471846125639313,
+    "llc_demand_mpki": 73.70448705182052,
+    "l2_demand_mpki": 83.94586664216533,
+    "llc_back_inval_pki": 34.52591861896325,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "parents": [],
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Sampler (valid, used, 16-bit tag, 14-bit signature, LRU)",
+   "entries": 4096,
+   "bits_per_entry": 36,
+   "bits": 147456,
+   "reads_per_access": 0.125,
+   "writes_per_access": 0.125
+  },
+  {
+   "name": "SHCT (3-bit counters)",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.1
+  }
+ ],
+ "storage_bits": 262144
+}

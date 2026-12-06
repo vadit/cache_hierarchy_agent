@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g01_03, fitness 1.0041. Idea: Keep the parent's PC-signature dead-block predictor but make it graduated instead of binary: insertion RRPV now has three levels (0 for confidently-reused signatures, max-1 default, max for confidently-dead signatures), giving real protection to high-confidence hot PCs instead of just avoiding one extra increment. Additionally, victim selection now consults the always-available `reused` bit: among blocks tied at the oldest RRPV, a block that has never been hit again at the LLC is evicted before one that has, since a confirmed hit is stronger evidence of future reuse than SRRIP-aging position alone. This directly targets the streaming/thrashing traces (mcf, lbm, milc, omnetpp) where many lines share a max-RRPV tie and the wrong one is currently evicted purely by scan order, while still protecting the genuinely hot lines that the parent SHIP policy under-protects.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 1.010 | 1.01 | 0.02 |\n| 654.roms_s-1613B | 1.083 | 0.999 | 2.79 | 0.00 |\n| 436.cactusADM-1804B | 1.071 | 1.009 | 4.94 | 0.01 |\n| 481.wrf-1281B | 0.992 | 0.997 | 7.34 | 0.05 |\n| 471.omnetpp-188B | 1.005 | 1.003 | 17.01 | 0.36 |\n| 433.milc-337B | 1.029 | 0.998 | 18.56 | 0.00 |\n| 470.lbm-1274B | 0.995 | 0.998 | 28.42 | 0.01 |\n| 605.mcf_s-1644B | 0.997 | 1.020 | 73.95 | 1.75 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

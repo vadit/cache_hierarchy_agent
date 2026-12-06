@@ -1,0 +1,4 @@
+Host: c262  Start: Sat Dec  5 09:04:27 CST 2026
+Binary: /scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g05_00/bin/cand_unaware_s1_g05_00
+Trace:  /scratch/user/aditav0630/433.milc-337B.champsimtrace.xz
+mv: cannot stat '/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g05_00/results/433.milc-337B.log.tmp': No such file or directory

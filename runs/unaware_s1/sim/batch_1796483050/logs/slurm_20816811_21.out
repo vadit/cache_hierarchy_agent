@@ -1,0 +1,4 @@
+Host: c268  Start: Sat Dec  5 09:04:27 CST 2026
+Binary: /scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g05_05/bin/cand_unaware_s1_g05_05
+Trace:  /scratch/user/aditav0630/605.mcf_s-1644B.champsimtrace.xz
+/var/spool/slurmd/job20816832/slurm_script: line 48: 2358754 Aborted                 (core dumped) "$BINARY" --warmup-instructions "$WARMUP" --simulation-instructions "$SIM" --json "${STEM}.json.tmp" "$TRACE" > "${STEM}.log.tmp" 2>&1

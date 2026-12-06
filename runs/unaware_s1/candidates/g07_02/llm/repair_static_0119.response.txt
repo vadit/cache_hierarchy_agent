@@ -1,0 +1,351 @@
+IDEA: The parent's reuse-weighted PSEL dueling is kept, but the previous implementation's SHiP sampler and per-block protect counter together blew the 32 KiB budget. I shrink the SHiP-lite sampler to a handful of sampled sets (64 rows x NUM_WAY, 28-bit partial-tag/sig/LRU entries) and a tiny 64-entry SHCT, keeping the 2-bit RRPV, 2-bit per-block protection-grace counter, and the reused-eviction-weighted PSEL training mechanism that drives the tight/loose protection-cap duel — this preserves the policy's reasoning while cutting total state to well under budget.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Protect grace counter per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "PSEL counter", "entries": 1, "bits_per_entry": 10, "reads_per_access": 1, "writes_per_access": 0.05},
+  {"name": "Last-evicted-reused tag per set", "entries": 2048, "bits_per_entry": 1, "reads_per_access": 0.1, "writes_per_access": 0.1},
+  {"name": "SHCT table (SHIP-lite)", "entries": 64, "bits_per_entry": 3, "reads_per_access": 0.2, "writes_per_access": 0.1},
+  {"name": "Sampler entries (partial tag + sig + valid/used/lru)", "entries": 1024, "bits_per_entry": 28, "reads_per_access": 0.03, "writes_per_access": 0.03}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <array>
+#include <vector>
+#include <cstdint>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/fwcounter.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr uint8_t PROTECT_HARD_MAX = 3;  // hard saturation point for the 2-bit grace counter
+  static constexpr uint8_t PROTECT_CAP_TIGHT = 1; // aggressive aging cap (omnetpp-like)
+  static constexpr uint8_t PROTECT_CAP_LOOSE = 3; // lenient aging cap (mcf-like)
+
+  static constexpr int SHIP_SIG_BITS = 6;
+  static constexpr std::size_t SHCT_SIZE = 1u << SHIP_SIG_BITS; // 64 entries
+  static constexpr unsigned SHCT_MASK = static_cast<unsigned>(SHCT_SIZE - 1);
+
+  static constexpr uint16_t PSEL_MAX = 1023;
+  static constexpr uint16_t PSEL_MID = 512;
+  static constexpr long LEADER_SPACING = 64; // 1 tight + 1 loose leader set per 64 sets
+
+  static constexpr long SAMPLE_SETS = 64;              // number of sampled rows (budget-friendly)
+  static constexpr unsigned SAMPLE_TAG_BITS = 16;       // partial address tag width in the sampler
+  static constexpr uint32_t SAMPLE_TAG_MASK = (1u << SAMPLE_TAG_BITS) - 1u;
+  static constexpr uint8_t SAMPLE_LRU_MAX = 15;         // 4-bit recency counter in the sampler
+
+  struct CANDIDATE_POLICY_SampleEntry {
+    bool valid = false;
+    bool used = false;
+    uint16_t tag = 0;
+    uint8_t sig = 0;
+    uint8_t lru = 0;
+  };
+
+  long NUM_SET, NUM_WAY;
+  long sample_interval = 1; // sample every Nth set
+  long n_samples = 0;       // number of sampled rows actually allocated
+
+  uint16_t PSEL = PSEL_MID;
+
+  std::vector<int> rrpv_values;
+  std::vector<uint8_t> protect_cnt;      // per-block aging-skip grace counter for "reused" blocks
+  std::vector<uint8_t> pending_victim_reused; // per-set: was the most recent eviction of a reused block?
+
+  std::vector<CANDIDATE_POLICY_SampleEntry> sampler; // small SHiP-lite sampler (only a few sets)
+  std::array<champsim::msl::fwcounter<3>, SHCT_SIZE> SHCT; // 3-bit saturating "dead-block" counters
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  int& get_rrpv(long set, long way);
+  uint8_t& get_protect(long set, long way);
+
+  bool is_tight_leader(long set) const;
+  bool is_loose_leader(long set) const;
+  uint8_t get_cap(long set) const;
+  void train_psel(long set, uint8_t hit);
+
+  static uint8_t ship_sig(champsim::address ip);
+  long sample_row_for_set(long set) const; // -1 if this set is not sampled
+  void sampler_train(long set, champsim::address full_addr, champsim::address ip);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+#include "champsim.h"
+
+// initialize replacement state
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      protect_cnt(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0}),
+      pending_victim_reused(static_cast<std::size_t>(NUM_SET), uint8_t{0})
+{
+  sample_interval = std::max<long>(1, NUM_SET / SAMPLE_SETS);
+  n_samples = std::max<long>(1, NUM_SET / sample_interval);
+  sampler.assign(static_cast<std::size_t>(n_samples * NUM_WAY), CANDIDATE_POLICY_SampleEntry{});
+}
+
+int& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+uint8_t& CANDIDATE_POLICY::get_protect(long set, long way) { return protect_cnt.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+bool CANDIDATE_POLICY::is_tight_leader(long set) const { return (set % LEADER_SPACING) == 0; }
+bool CANDIDATE_POLICY::is_loose_leader(long set) const { return (set % LEADER_SPACING) == (LEADER_SPACING / 2); }
+
+uint8_t CANDIDATE_POLICY::get_cap(long set) const
+{
+  if (is_tight_leader(set))
+    return PROTECT_CAP_TIGHT;
+  if (is_loose_leader(set))
+    return PROTECT_CAP_LOOSE;
+  return (PSEL >= PSEL_MID) ? PROTECT_CAP_LOOSE : PROTECT_CAP_TIGHT;
+}
+
+// Train the PSEL set-dueling selector, weighting the strength of each
+// leader-set miss by whether the *most recent* eviction observed in that
+// set was of a "reused" block (tracked via pending_victim_reused, updated
+// in find_victim). A tight-leader miss that follows the eviction of a
+// reused block is strong evidence that the tight cap evicts would-be-
+// reused data too early, so it pushes PSEL hard toward the loose cap. A
+// loose-leader miss that follows the eviction of a *non*-reused block is
+// strong evidence the loose cap is wasting protection grace on
+// unproductive data, so it pushes PSEL hard toward the tight cap. The
+// opposite (weaker-signal) cases move PSEL by only one step.
+void CANDIDATE_POLICY::train_psel(long set, uint8_t hit)
+{
+  if (hit)
+    return;
+
+  bool reused_last_evict = pending_victim_reused[static_cast<std::size_t>(set)] != 0;
+
+  if (is_tight_leader(set)) {
+    int inc = reused_last_evict ? 2 : 1;
+    PSEL = static_cast<uint16_t>(std::min<int>(PSEL_MAX, static_cast<int>(PSEL) + inc));
+  } else if (is_loose_leader(set)) {
+    int dec = reused_last_evict ? 1 : 2;
+    PSEL = static_cast<uint16_t>(std::max<int>(0, static_cast<int>(PSEL) - dec));
+  }
+}
+
+uint8_t CANDIDATE_POLICY::ship_sig(champsim::address ip) { return static_cast<uint8_t>(ip.to<uint64_t>() & SHCT_MASK); }
+
+long CANDIDATE_POLICY::sample_row_for_set(long set) const
+{
+  if ((set % sample_interval) != 0)
+    return -1;
+  long row = set / sample_interval;
+  if (row >= n_samples)
+    return -1;
+  return row;
+}
+
+// Tiny SHiP-lite sampler: only a handful of sets keep a small per-way
+// table of (partial tag, signature, used, lru). On a sampled access that
+// matches a resident tag, treat it as evidence of reuse and push the
+// corresponding SHCT entry toward "likely reused" (decrement the
+// dead-block counter). On a sampled access that misses the small table,
+// evict the LRU entry; if it was never matched again before eviction,
+// push its signature's SHCT entry toward "likely dead" (increment the
+// counter).
+void CANDIDATE_POLICY::sampler_train(long set, champsim::address full_addr, champsim::address ip)
+{
+  long row = sample_row_for_set(set);
+  if (row < 0)
+    return;
+
+  auto base = static_cast<std::size_t>(row * NUM_WAY);
+  auto row_begin = std::next(std::begin(sampler), static_cast<long>(base));
+  auto row_end = std::next(row_begin, NUM_WAY);
+
+  uint16_t tag = static_cast<uint16_t>(full_addr.to<uint64_t>() & SAMPLE_TAG_MASK);
+  uint8_t sig = ship_sig(ip);
+
+  auto match = std::find_if(row_begin, row_end, [tag](const CANDIDATE_POLICY_SampleEntry& e) { return e.valid && e.tag == tag; });
+
+  if (match != row_end) {
+    SHCT[match->sig] -= 1;
+    match->used = true;
+    match->lru = 0;
+    for (auto it = row_begin; it != row_end; ++it)
+      if (it != match && it->lru < SAMPLE_LRU_MAX)
+        ++it->lru;
+    return;
+  }
+
+  auto victim = std::max_element(row_begin, row_end, [](const CANDIDATE_POLICY_SampleEntry& a, const CANDIDATE_POLICY_SampleEntry& b) {
+    if (a.valid != b.valid)
+      return a.valid < b.valid; // prefer invalid entries first
+    return a.lru < b.lru;
+  });
+
+  if (victim->valid && !victim->used)
+    SHCT[victim->sig] += 1;
+
+  victim->valid = true;
+  victim->used = false;
+  victim->tag = tag;
+  victim->sig = sig;
+  victim->lru = 0;
+  for (auto it = row_begin; it != row_end; ++it)
+    if (it != victim && it->valid && it->lru < SAMPLE_LRU_MAX)
+      ++it->lru;
+}
+
+// find replacement victim
+//
+// Bounded-protection mechanism: a per-block grace counter is bounded by a
+// per-set adaptive cap chosen via reuse-weighted DRRIP-style dueling.
+// Whichever block is ultimately chosen as the victim has its "reused" bit
+// recorded into a per-set tag (pending_victim_reused) that the PSEL
+// training logic later consults to weight how strongly a subsequent miss
+// in that set should move the selector.
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                       champsim::address full_addr, access_type type)
+{
+  auto rrpv_begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  auto protect_begin = std::next(std::begin(protect_cnt), set * NUM_WAY);
+  const uint8_t cap = get_cap(set);
+
+  // Bounded loop: guarantees termination while allowing a protected aging
+  // sweep, a fallback unprotected sweep, and a final guaranteed-progress
+  // sweep.
+  for (int round = 0; round < 3; ++round) {
+    long victim = -1;
+    long any_at_max = -1;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      int rrpv = *std::next(rrpv_begin, w);
+      if (rrpv == maxRRPV) {
+        if (any_at_max == -1)
+          any_at_max = w;
+        bool protected_block = current_set[w].reused && (*std::next(protect_begin, w) < cap);
+        if (!protected_block) {
+          victim = w;
+          break;
+        }
+      }
+    }
+    if (victim != -1) {
+      pending_victim_reused[static_cast<std::size_t>(set)] = current_set[victim].reused ? 1 : 0;
+      return victim;
+    }
+    if (any_at_max != -1) {
+      pending_victim_reused[static_cast<std::size_t>(set)] = current_set[any_at_max].reused ? 1 : 0;
+      return any_at_max; // all maxRRPV candidates currently protected; must still evict one
+    }
+
+    // No block has reached maxRRPV yet: age the set.
+    int cur_max = 0;
+    for (long w = 0; w < NUM_WAY; ++w)
+      cur_max = std::max(cur_max, *std::next(rrpv_begin, w));
+    int delta = maxRRPV - cur_max;
+    if (delta == 0)
+      delta = 1; // safety: force progress if something unexpected happened
+
+    bool progressed = false;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      bool protected_block = current_set[w].reused && (*std::next(protect_begin, w) < cap);
+      if (!protected_block) {
+        *std::next(rrpv_begin, w) += delta;
+        if (current_set[w].reused)
+          *std::next(protect_begin, w) = 0; // just paid its exhaustion cost; start fresh
+        progressed = true;
+      } else {
+        auto& pc = *std::next(protect_begin, w);
+        if (pc < PROTECT_HARD_MAX)
+          ++pc; // consume one unit of grace for this skip
+      }
+    }
+    if (!progressed) {
+      // Every block in the set is still within its protection grace: force
+      // a sweep anyway and mark all as grace-exhausted so the next round
+      // can make progress.
+      for (long w = 0; w < NUM_WAY; ++w) {
+        *std::next(rrpv_begin, w) += delta;
+        *std::next(protect_begin, w) = PROTECT_HARD_MAX;
+      }
+    }
+  }
+
+  // Should not be reached, but guarantee a valid way is always returned.
+  pending_victim_reused[static_cast<std::size_t>(set)] = current_set[0].reused ? 1 : 0;
+  return 0;
+}
+
+// called on every cache hit and cache fill
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                    champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)victim_addr;
+  (void)type;
+
+  // train the reuse-weighted set-dueling selector from the real hit/miss
+  // outcome of this access (only leader sets actually move PSEL; follower
+  // sets are inert)
+  train_psel(set, hit);
+
+  // tiny SHiP-lite sampler training (only active on a small number of
+  // sampled sets; no-op elsewhere)
+  sampler_train(set, full_addr, ip);
+
+  if (hit) {
+    get_rrpv(set, way) = 0;
+    get_protect(set, way) = 0; // real hit refreshes full protection grace
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                  access_type type)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)victim_addr;
+
+  get_protect(set, way) = 0;
+
+  // handle writeback access
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    return;
+  }
+
+  // SHIP-lite prediction: SHCT is a small "dead-block" counter indexed by
+  // a hash of the PC; a saturated counter predicts the block is unlikely
+  // to be reused, so it is inserted at maxRRPV (evict soon). Otherwise a
+  // mildly protected default is used.
+  uint8_t sig = ship_sig(ip);
+
+  get_rrpv(set, way) = maxRRPV - 1;
+  if (SHCT[sig].is_max())
+    get_rrpv(set, way) = maxRRPV;
+}
+```

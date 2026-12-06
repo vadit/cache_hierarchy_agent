@@ -1,0 +1,3 @@
+The change hurt overall (fitness dropped 1.0283→1.0057). It helped only on omnetpp and mcf (slight gains), but hurt badly on roms_s (1.076→0.999) and cactusADM (1.107→1.016), plus small regressions on gromacs/milc/lbm. The added "predicted-dead" bit likely misclassifies many never-reused blocks as "live" due to SHiP predictor noise, causing roms_s/cactusADM's previously-evicted dead blocks to now be protected, increasing residency of truly dead lines and raising MPKI/back-invalidations instead of reducing them.
+
+Suggestion: validate SHiP's dead-prediction accuracy per trace before trusting it in the tie-break, or fall back to the parent's simple reused-only rule when predicted-dead confidence is low (e.g., via PC-based confidence counters).

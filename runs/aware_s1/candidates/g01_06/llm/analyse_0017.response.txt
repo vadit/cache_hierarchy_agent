@@ -1,0 +1,3 @@
+The change helped overall (avg fitness 1.0063 > 1.0). Gains are clear on cactusADM (+3.0%), gromacs (+1.9%), and mcf (+0.7%), where SHiP signatures correctly identify reuse patterns and the upper-level reprieve check saves hot lines. It hurt slightly on wrf (-0.4%) and milc/lbm (-0.5%), likely because these streaming/low-reuse workloads suffer extra latency/bandwidth from the upper-level back-invalidation check without gaining eviction-quality benefits, and SHiP signature aliasing may mispredict reuse for some wrf PCs.
+
+Suggestion: skip the upper-level reprieve query when the SHiP predictor already classifies the signature as strongly streaming (near-LRU insertion), avoiding wasted queries on lbm/milc/wrf while keeping it for uncertain/high-reuse signatures.

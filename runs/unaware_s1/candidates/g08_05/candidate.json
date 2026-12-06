@@ -1,0 +1,127 @@
+{
+ "id": "g08_05",
+ "generation": 8,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "g03_07"
+ ],
+ "repairs": 0,
+ "response_text": "IDEA: Replace the parent's permanent \"never-reused\" tie-break with a one-shot, self-renewing grace mechanism: each block gets a single extra life the first time it is spared at a max-RRPV tie due to its `reused` bit, tracked by an added 1-bit \"spared\" flag per block. If the block is hit again afterward (proving continued reuse) its grace renews (spared cleared); if it is tied again without an intervening hit, it loses its protection and becomes equally evictable as a never-reused block. This prevents the previous unconditional protection of reused-but-now-stale blocks from starving true eviction candidates in high-churn sets (e.g. 654.roms_s), while still giving genuinely hot blocks indefinite protection.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT (SHIP counter table)\", \"entries\": 16384, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHIP sampler table (address/ip/valid/used/last_used per sampled way)\", \"entries\": 1024, \"bits_per_entry\": 92, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Per-block one-shot grace (spared) bit\", \"entries\": 32768, \"bits_per_entry\": 1, \"reads_per_access\": 1, \"writes_per_access\": 1}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n  std::vector<bool>::reference get_spared(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  // One-shot grace bit: a block that is spared from eviction at a max-RRPV\n  // tie because its \"reused\" bit is set gets this flag set, consuming its\n  // one-time protection credit. If it is hit again before the next tie, the\n  // credit renews (flag cleared) since it proved continued usefulness.\n  std::vector<bool> spared;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      spared(static_cast<std::size_t>(NUM_SET * NUM_WAY), false), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nstd::vector<bool>::reference CANDIDATE_POLICY::get_spared(long set, long way) { return spared.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto end = std::next(begin, NUM_WAY);\n\n  int max_val = *std::max_element(begin, end);\n\n  // Among ways currently at the maximum RRPV, prefer to evict one that is\n  // not \"protected\". A way is protected only if its reused bit is set AND\n  // it still holds its one-time grace credit (spared == false). Blocks that\n  // have already consumed their grace (spared == true) without earning a\n  // fresh hit are treated the same as never-reused blocks: fully evictable.\n  long victim_way = -1;\n  long fallback_way = -1;\n  for (long w = 0; w < NUM_WAY; ++w) {\n    if (*std::next(begin, w) == max_val) {\n      bool protected_flag = current_set[w].reused && !get_spared(set, w);\n      if (fallback_way < 0)\n        fallback_way = w;\n      if (!protected_flag) {\n        victim_way = w;\n        break;\n      }\n    }\n  }\n  if (victim_way < 0)\n    victim_way = fallback_way;\n\n  // Any other max-RRPV way that was passed over this round because it was\n  // protected (reused && not yet spared) now consumes its one-time grace\n  // credit: it will be fully evictable at the next tie unless it earns a\n  // fresh hit beforehand (which renews the credit in update_replacement_state).\n  for (long w = 0; w < NUM_WAY; ++w) {\n    if (w == victim_way)\n      continue;\n    if (*std::next(begin, w) == max_val) {\n      if (current_set[w].reused && !get_spared(set, w))\n        get_spared(set, w) = true;\n    }\n  }\n\n  // SRRIP aging: shift the whole set so the current max reaches maxRRPV\n  if (auto rrpv_update = maxRRPV - max_val; rrpv_update != 0)\n    for (auto it = begin; it != end; ++it)\n      *it += rrpv_update;\n\n  assert(victim_way >= 0 && victim_way < NUM_WAY);\n  return victim_way;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit) {\n    get_rrpv(set, way) = 0;\n    // A real LLC hit proves continued usefulness: renew this block's\n    // one-time grace credit so it can be spared again at a future tie.\n    get_spared(set, way) = false;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // New occupant starts with no consumed grace credit.\n  get_spared(set, way) = false;\n\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n```",
+ "idea": "Replace the parent's permanent \"never-reused\" tie-break with a one-shot, self-renewing grace mechanism: each block gets a single extra life the first time it is spared at a max-RRPV tie due to its `reused` bit, tracked by an added 1-bit \"spared\" flag per block. If the block is hit again afterward (proving continued reuse) its grace renews (spared cleared); if it is tied again without an intervening hit, it loses its protection and becomes equally evictable as a never-reused block. This prevents the previous unconditional protection of reused-but-now-stale blocks from starving true eviction candidates in high-churn sets (e.g. 654.roms_s), while still giving genuinely hot blocks indefinite protection.",
+ "l2_policy": "lru",
+ "storage_bits": 241664,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT (SHIP counter table)",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHIP sampler table (address/ip/valid/used/last_used per sampled way)",
+   "entries": 1024,
+   "bits_per_entry": 92,
+   "bits": 94208,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Per-block one-shot grace (spared) bit",
+   "entries": 32768,
+   "bits_per_entry": 1,
+   "bits": 32768,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  }
+ ],
+ "header": "#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n  std::vector<bool>::reference get_spared(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  // One-shot grace bit: a block that is spared from eviction at a max-RRPV\n  // tie because its \"reused\" bit is set gets this flag set, consuming its\n  // one-time protection credit. If it is hit again before the next tie, the\n  // credit renews (flag cleared) since it proved continued usefulness.\n  std::vector<bool> spared;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      spared(static_cast<std::size_t>(NUM_SET * NUM_WAY), false), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nstd::vector<bool>::reference CANDIDATE_POLICY::get_spared(long set, long way) { return spared.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto end = std::next(begin, NUM_WAY);\n\n  int max_val = *std::max_element(begin, end);\n\n  // Among ways currently at the maximum RRPV, prefer to evict one that is\n  // not \"protected\". A way is protected only if its reused bit is set AND\n  // it still holds its one-time grace credit (spared == false). Blocks that\n  // have already consumed their grace (spared == true) without earning a\n  // fresh hit are treated the same as never-reused blocks: fully evictable.\n  long victim_way = -1;\n  long fallback_way = -1;\n  for (long w = 0; w < NUM_WAY; ++w) {\n    if (*std::next(begin, w) == max_val) {\n      bool protected_flag = current_set[w].reused && !get_spared(set, w);\n      if (fallback_way < 0)\n        fallback_way = w;\n      if (!protected_flag) {\n        victim_way = w;\n        break;\n      }\n    }\n  }\n  if (victim_way < 0)\n    victim_way = fallback_way;\n\n  // Any other max-RRPV way that was passed over this round because it was\n  // protected (reused && not yet spared) now consumes its one-time grace\n  // credit: it will be fully evictable at the next tie unless it earns a\n  // fresh hit beforehand (which renews the credit in update_replacement_state).\n  for (long w = 0; w < NUM_WAY; ++w) {\n    if (w == victim_way)\n      continue;\n    if (*std::next(begin, w) == max_val) {\n      if (current_set[w].reused && !get_spared(set, w))\n        get_spared(set, w) = true;\n    }\n  }\n\n  // SRRIP aging: shift the whole set so the current max reaches maxRRPV\n  if (auto rrpv_update = maxRRPV - max_val; rrpv_update != 0)\n    for (auto it = begin; it != end; ++it)\n      *it += rrpv_update;\n\n  assert(victim_way >= 0 && victim_way < NUM_WAY);\n  return victim_way;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit) {\n    get_rrpv(set, way) = 0;\n    // A real LLC hit proves continued usefulness: renew this block's\n    // one-time grace credit so it can be spared again at a future tie.\n    get_spared(set, way) = false;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // New occupant starts with no consumed grace credit.\n  get_spared(set, way) = false;\n\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g08_05/bin/cand_unaware_s1_g08_05",
+ "build_errors": "",
+ "score": {
+  "fitness": 1.0210654157380983,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "481.wrf-1281B",
+  "worst_speedup": 0.9918030372457189,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.0216124005591354,
+    "ipc": 2.0878218231160623,
+    "llc_demand_mpki": 0.9802999901970001,
+    "l2_demand_mpki": 1.9699999803000001,
+    "llc_back_inval_pki": 0.1329799986702,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.068741763723237,
+    "ipc": 0.9654880410258267,
+    "llc_demand_mpki": 2.41175,
+    "l2_demand_mpki": 2.8114,
+    "llc_back_inval_pki": 2.58457,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.0638003801402671,
+    "ipc": 0.9697752858087723,
+    "llc_demand_mpki": 4.509039909819202,
+    "l2_demand_mpki": 5.273739894525202,
+    "llc_back_inval_pki": 4.400249911995002,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9918030372457189,
+    "ipc": 0.7639766392447951,
+    "llc_demand_mpki": 7.442289925577101,
+    "l2_demand_mpki": 7.5695799243042,
+    "llc_back_inval_pki": 6.6077399339226,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 1.0044914578681048,
+    "ipc": 0.320796341091999,
+    "llc_demand_mpki": 16.728369498148915,
+    "l2_demand_mpki": 21.43542935693712,
+    "llc_back_inval_pki": 10.73769967786901,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.028757948058234,
+    "ipc": 0.5686089502297629,
+    "llc_demand_mpki": 18.08034927678603,
+    "l2_demand_mpki": 18.57802925687883,
+    "llc_back_inval_pki": 20.169209193231634,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9945861392805121,
+    "ipc": 0.6116617344304262,
+    "llc_demand_mpki": 28.481489430370214,
+    "l2_demand_mpki": 28.643149427137015,
+    "llc_back_inval_pki": 15.089869698202607,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 0.9978888423523568,
+    "ipc": 0.15486710974640566,
+    "llc_demand_mpki": 73.67274705309012,
+    "l2_demand_mpki": 83.94364664225414,
+    "llc_back_inval_pki": 34.52987861880486,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The one-shot \"spared\" grace mechanism did not help\u2014overall fitness dropped (1.0211 vs 1.0283). It hurt most on 436.cactusADM (1.107\u21921.064), 654.roms_s (1.076\u21921.069), and 605.mcf_s (1.008\u21920.998), while being roughly neutral elsewhere. Likely cause: the single-use grace expires too quickly in high-reuse-interval workloads (cactusADM, mcf), prematurely exposing blocks that need multiple tie survivals before their next reuse, effectively reverting toward baseline SRRIP behavior and losing the parent's unconditional reused-bit protection benefit. Suggestion: allow the grace life to persist across more than one tie (e.g., a 2-bit saturating counter instead of 1-bit spared flag) so blocks get 2\u20133 reprieves before losing protection, better matching longer reuse distances in cactusADM/mcf while still curbing roms_s-style starvation."
+}

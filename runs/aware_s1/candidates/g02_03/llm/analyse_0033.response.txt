@@ -1,0 +1,3 @@
+The change hurt overall (0.9866 vs 1.0260). Most traces regressed, especially lbm (1.033→0.816, huge back-invalidations PKI 49.97) and omnetpp (1.011→0.954). Only mcf improved slightly. Likely cause: the truncated tags/IP-signatures in the small fixed 2048-entry FIFO sampler cause aliasing/noisy SHIP predictions, and the FIFO replacement (vs LRU) loses recency info, degrading reuse prediction precisely on streaming/thrashing workloads (lbm, omnetpp, cactusADM) where the cross-level reprieve now fires on false positives, increasing back-invalidations instead of reducing them.
+
+Suggestion: increase tag width or add a confidence counter per sampler entry to filter aliased signatures before granting the reprieve, rather than relying on FIFO replacement alone.

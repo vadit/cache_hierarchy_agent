@@ -1,0 +1,3 @@
+The grace-counter change mostly helped: omnetpp improved sharply (0.887→0.975) by preventing stale reused blocks from hogging space indefinitely, and gromacs/lbm/wrf ticked up slightly. However, mcf regressed notably (1.141→1.089) despite lower back-invalidations PKI, suggesting mcf relies on long-lived reused blocks that the grace cap now evicts too early, hurting hit rate even though inclusion victims dropped. Roms/cactusADM/milc stayed flat, as intended.
+
+Suggestion: make the grace-counter threshold adaptive per-set or per-application (e.g., via a small saturating counter keyed on recent hit-rate for reused blocks), so mcf-like access patterns get a higher grace limit while omnetpp-like ones keep the tighter cap.

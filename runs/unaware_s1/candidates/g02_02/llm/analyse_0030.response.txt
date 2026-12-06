@@ -1,0 +1,3 @@
+The set-dueling gate hurt overall: fitness fell from 1.0283 to 1.0070. It mostly backfired—roms_s dropped sharply (1.076→1.005) and cactusADM lost much of its gain (1.107→1.032), while mcf improved slightly (1.008→1.012) and others stayed flat. Likely cause: too few leader sets / slow PSEL convergence misjudged which policy wins per trace, and follower sets inherited a global decision that doesn't match per-set/per-phase behavior, especially hurting cactusADM where the tie-break was previously a big win.
+
+Suggestion: use per-set adaptive tie-break (local reuse-history counter per set) instead of global PSEL, or increase leader-set count/sampling rate to stabilize PSEL convergence before trusting global winner.

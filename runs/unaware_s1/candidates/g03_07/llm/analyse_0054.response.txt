@@ -1,0 +1,3 @@
+The tie-breaking fix helped overall (1.0236→1.0283). Biggest gains: 436.cactusADM (1.071→1.107) and 605.mcf_s (0.997→1.008), where many same-RRPV blocks compete and preferring never-reused victims better targets dead blocks. Slight regression on 654.roms_s (1.083→1.076), likely because reused-bit preference evicts a reused-but-low-value block that SHIP would have kept, hurting its reuse pattern. 481.wrf, 470.lbm, 433.milc, 471.omnetpp show negligible change despite the hypothesis, suggesting the reused bit isn't discriminating well there.
+
+Suggestion: decay or reset the reused bit periodically (or scale by recency) so stale "reused" blocks don't get unfairly protected in high-churn traces like roms_s.

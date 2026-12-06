@@ -81,7 +81,7 @@
     "virtual_prefetch": false,
     "prefetch_activate": "LOAD,PREFETCH",
     "prefetcher": "no",
-    "replacement": "srrip"
+    "replacement": "lru"
   },
   "ITLB": {
     "sets": 16,

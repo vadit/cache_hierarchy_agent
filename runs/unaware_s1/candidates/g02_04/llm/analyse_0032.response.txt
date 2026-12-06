@@ -1,0 +1,3 @@
+Overall, the change helped slightly (fitness 1.0236→1.0283). Biggest win: cactusADM (1.071→1.107), plus mcf (0.997→1.008) — both benefit from protecting reused blocks against streaming/thrashing neighbors. Small regression on roms (1.083→1.076), likely because its reuse pattern is short-lived/cyclic, so preserving "reused" blocks delays eviction of now-dead reused lines, increasing pressure elsewhere. Gromacs, wrf, omnetpp, milc, lbm essentially unchanged, consistent with the tie-break rarely triggering or being neutral there.
+
+Suggestion: add a recency/aging component to the reused bit (e.g., clear it periodically or combine with RRPV increment count) so stale reused blocks in cyclic traces like roms don't get unfairly protected indefinitely.

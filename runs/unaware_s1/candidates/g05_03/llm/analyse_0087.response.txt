@@ -1,0 +1,3 @@
+The change helped overall (fitness 1.0389→1.0431), driven almost entirely by mcf (1.081→1.117), confirming the hypothesis that mcf's long-reuse sets benefited from the dueled long threshold instead of a fixed short one. Other traces (gromacs, wrf, omnetpp, lbm) show tiny regressions (~0.001), likely PSEL misclassification or leader-set overhead/noise rather than a fundamental conflict. Cactusadm and roms are flat/slightly positive, as expected.
+
+Suggestion: add a third, intermediate threshold (e.g., 5) or make PSEL per-core/phase-aware to reduce misclassification noise on borderline traces like wrf and lbm.

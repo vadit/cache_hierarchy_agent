@@ -1,0 +1,263 @@
+IDEA: Replace the parent's permanent "never-reused" tie-break (which can protect a stale block forever once it's been hit even once, hurting cyclic-reuse traces like roms) with a bounded, self-decaying protection credit. Each block gets a 2-bit `protect` counter set to max on an LLC hit; at eviction time we prefer an unprotected tied block, but every protected block that is *spared* because of this preference loses one unit of credit. After a bounded number of "free passes" without being re-hit, a once-useful-but-now-stale block loses its protection and becomes evictable like any other, fixing the roms-style staleness issue while still shielding actively-reused blocks in gromacs/cactusADM/mcf. To afford this extra per-block state within budget, the heavy full-address/ip/timestamp SHiP sampler is replaced with a much leaner fixed-size sampler (truncated tag + stored SHCT-index + small LRU counter) that keeps the same SHiP-lite insertion-prediction mechanism at a fraction of the storage cost.
+
+L2_POLICY: lru
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Protect counter per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHIP sampler entry (valid+used+tag10+sig12+lru4)", "entries": 2048, "bits_per_entry": 28, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT counters", "entries": 4096, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "access_type.h"
+#include "address.h"
+#include "block.h"
+#include "cache.h"
+#include "champsim.h"
+#include "modules.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+public:
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                    champsim::address ip, champsim::address full_addr, access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                 champsim::address victim_addr, access_type type, uint8_t hit);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                               champsim::address victim_addr, access_type type);
+  void replacement_final_stats();
+
+private:
+  static constexpr int MAX_RRPV = 3;
+  static constexpr int PROTECT_MAX = 3;
+  static constexpr std::size_t SHCT_SIZE = 4096; // power of two
+  static constexpr unsigned SHCT_MAX = 7;
+  static constexpr long SAMPLE_SET_TARGET = 128;
+  static constexpr int SAMPLER_TAG_BITS = 10;
+  static constexpr uint8_t SAMPLER_LRU_MAX = 15;
+
+  struct CANDIDATE_POLICY_sampler_entry {
+    bool valid = false;
+    bool used = false;
+    uint16_t tag = 0;
+    uint16_t sig = 0;
+    uint8_t lru = 0;
+  };
+
+  long NUM_SET;
+  long NUM_WAY;
+  long OFFSET_BITS;
+  long sample_interval;
+  long num_sample_sets;
+
+  std::vector<uint8_t> rrpv;        // NUM_SET*NUM_WAY, values 0..MAX_RRPV
+  std::vector<uint8_t> protect_cnt; // NUM_SET*NUM_WAY, values 0..PROTECT_MAX
+  std::vector<CANDIDATE_POLICY_sampler_entry> sampler; // num_sample_sets*NUM_WAY
+  std::array<uint8_t, SHCT_SIZE> SHCT{};               // 0..SHCT_MAX
+
+  uint8_t& get_rrpv(long set, long way) { return rrpv[static_cast<std::size_t>(set * NUM_WAY + way)]; }
+  uint8_t& get_protect(long set, long way) { return protect_cnt[static_cast<std::size_t>(set * NUM_WAY + way)]; }
+
+  unsigned hash_ip(champsim::address ip) const
+  {
+    uint64_t v = ip.to<uint64_t>();
+    uint64_t h = (v >> 2) ^ (v >> 13) ^ (v >> 23);
+    return static_cast<unsigned>(h & (SHCT_SIZE - 1));
+  }
+
+  uint16_t make_tag(champsim::address addr) const
+  {
+    uint64_t v = addr.to<uint64_t>() >> OFFSET_BITS;
+    return static_cast<uint16_t>(v & ((1u << SAMPLER_TAG_BITS) - 1));
+  }
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), OFFSET_BITS(cache->OFFSET_BITS.count())
+{
+  sample_interval = std::max<long>(1, NUM_SET / SAMPLE_SET_TARGET);
+  num_sample_sets = std::max<long>(1, NUM_SET / sample_interval);
+
+  rrpv.assign(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(MAX_RRPV));
+  protect_cnt.assign(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(0));
+  sampler.assign(static_cast<std::size_t>(num_sample_sets * NUM_WAY), CANDIDATE_POLICY_sampler_entry{});
+  SHCT.fill(0);
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                                    champsim::address ip, champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)current_set;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  long base = set * NUM_WAY;
+
+  int max_val = -1;
+  for (long w = 0; w < NUM_WAY; ++w)
+    max_val = std::max(max_val, static_cast<int>(rrpv[static_cast<std::size_t>(base + w)]));
+
+  long victim = -1;
+  // Prefer an unprotected block among those tied at the max RRPV.
+  for (long w = 0; w < NUM_WAY; ++w) {
+    if (static_cast<int>(rrpv[static_cast<std::size_t>(base + w)]) == max_val && protect_cnt[static_cast<std::size_t>(base + w)] == 0) {
+      victim = w;
+      break;
+    }
+  }
+  if (victim < 0) {
+    // All tied blocks are protected; fall back to the first at max RRPV.
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (static_cast<int>(rrpv[static_cast<std::size_t>(base + w)]) == max_val) {
+        victim = w;
+        break;
+      }
+    }
+  }
+
+  // Spend one unit of protection credit from every tied block that was spared this round.
+  for (long w = 0; w < NUM_WAY; ++w) {
+    if (w != victim && static_cast<int>(rrpv[static_cast<std::size_t>(base + w)]) == max_val) {
+      if (protect_cnt[static_cast<std::size_t>(base + w)] > 0)
+        protect_cnt[static_cast<std::size_t>(base + w)]--;
+    }
+  }
+
+  int rrpv_update = MAX_RRPV - max_val;
+  if (rrpv_update != 0) {
+    for (long w = 0; w < NUM_WAY; ++w)
+      rrpv[static_cast<std::size_t>(base + w)] = static_cast<uint8_t>(rrpv[static_cast<std::size_t>(base + w)] + rrpv_update);
+  }
+
+  assert(victim >= 0 && victim < NUM_WAY);
+  return victim;
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)victim_addr;
+  (void)type;
+
+  // Lightweight SHiP sampler training on a subset of sets.
+  if ((set % sample_interval) == 0) {
+    long sample_idx = set / sample_interval;
+    if (sample_idx < num_sample_sets) {
+      long base = sample_idx * NUM_WAY;
+      uint16_t tag = make_tag(full_addr);
+
+      long match = -1;
+      for (long w = 0; w < NUM_WAY; ++w) {
+        auto& e = sampler[static_cast<std::size_t>(base + w)];
+        if (e.valid && e.tag == tag) {
+          match = w;
+          break;
+        }
+      }
+
+      if (match >= 0) {
+        auto& e = sampler[static_cast<std::size_t>(base + match)];
+        if (SHCT[e.sig] > 0)
+          SHCT[e.sig]--;
+        e.used = true;
+        e.lru = 0;
+        for (long w = 0; w < NUM_WAY; ++w) {
+          if (w != match) {
+            auto& o = sampler[static_cast<std::size_t>(base + w)];
+            if (o.lru < SAMPLER_LRU_MAX)
+              o.lru++;
+          }
+        }
+      } else {
+        long victim_w = 0;
+        uint8_t best = 0;
+        for (long w = 0; w < NUM_WAY; ++w) {
+          auto& e = sampler[static_cast<std::size_t>(base + w)];
+          if (!e.valid) {
+            victim_w = w;
+            best = SAMPLER_LRU_MAX + 1;
+            break;
+          }
+          if (e.lru >= best) {
+            best = e.lru;
+            victim_w = w;
+          }
+        }
+        auto& e = sampler[static_cast<std::size_t>(base + victim_w)];
+        if (e.valid && !e.used) {
+          if (SHCT[e.sig] < SHCT_MAX)
+            SHCT[e.sig]++;
+        }
+        e.valid = true;
+        e.used = false;
+        e.tag = tag;
+        e.sig = static_cast<uint16_t>(hash_ip(ip));
+        e.lru = 0;
+        for (long w = 0; w < NUM_WAY; ++w) {
+          if (w != victim_w) {
+            auto& o = sampler[static_cast<std::size_t>(base + w)];
+            if (o.lru < SAMPLER_LRU_MAX)
+              o.lru++;
+          }
+        }
+      }
+    }
+  }
+
+  if (hit) {
+    get_rrpv(set, way) = 0;
+    get_protect(set, way) = PROTECT_MAX;
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)victim_addr;
+
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = static_cast<uint8_t>(MAX_RRPV - 1);
+    get_protect(set, way) = 0;
+    return;
+  }
+
+  unsigned sig = hash_ip(ip);
+  if (SHCT[sig] >= SHCT_MAX)
+    get_rrpv(set, way) = static_cast<uint8_t>(MAX_RRPV);
+  else
+    get_rrpv(set, way) = static_cast<uint8_t>(MAX_RRPV - 1);
+
+  get_protect(set, way) = 0;
+}
+
+void CANDIDATE_POLICY::replacement_final_stats() {}
+```

@@ -1,0 +1,3 @@
+The change helped overall (1.0312 vs 1.0288). Biggest gain: roms (1.069→1.088), likely because set-dueling let reprieve stay enabled there without being diluted by sets where it wasn't profitable. lbm improved too (0.989→0.996), consistent with the dueling disabling costly reprieve/queries on a trace where it hurt. Slight regressions on gromacs and milc are negligible, suggesting PSEL misclassified a few sets or dueling overhead/noise. cactusADM and wrf stayed flat rather than improving further, suggesting the leader-set sampling may be too coarse to capture their phase behavior.
+
+Suggestion: make PSEL adaptation phase-aware (e.g., reset/re-bias periodically or use a shorter window) so cactusADM/wrf's phase changes are tracked rather than averaged out.

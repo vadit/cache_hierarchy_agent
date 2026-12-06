@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_ship, fitness 1.0236. Idea: The repository ship policy (baseline bl19_incl_l2lru512k_llcship).\nNew: g01_01, fitness 0.9785. Idea: The parent's SHIP predictor relies purely on a PC-signature table trained via a tiny sampler, but the LLC already tracks, for free, whether each resident block has actually been hit in the LLC since fill (`reused`). This ground-truth reuse signal is more reliable than any PC-based prediction for blocks that have already proven useful, yet the parent's RRIP victim search ignores it completely and may still evict a demonstrably-reused block just because its RRPV happens to be numerically largest. We change `find_victim` to prefer evicting the highest-RRPV block *among the non-reused blocks* in the set, only falling back to evicting a reused block if every block in the set has already been reused; this costs no extra storage and should reduce needless inclusion-victim back-invalidations on traces with strong LLC-level reuse (wrf, lbm, milc, mcf) without hurting the others.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 1.022 | 1.008 | 1.01 | 0.69 |\n| 654.roms_s-1613B | 1.083 | 1.076 | 2.26 | 2.71 |\n| 436.cactusADM-1804B | 1.071 | 1.106 | 4.08 | 5.04 |\n| 481.wrf-1281B | 0.992 | 0.934 | 8.33 | 11.63 |\n| 471.omnetpp-188B | 1.005 | 0.857 | 21.00 | 28.86 |\n| 433.milc-337B | 1.029 | 1.029 | 18.08 | 23.14 |\n| 470.lbm-1274B | 0.995 | 0.778 | 38.92 | 56.47 |\n| 605.mcf_s-1644B | 0.997 | 1.092 | 72.44 | 106.10 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

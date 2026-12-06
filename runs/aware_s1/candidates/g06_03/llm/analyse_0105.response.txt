@@ -1,0 +1,3 @@
+Overall it hurt slightly (1.0203 vs 1.0234). Gains were negligible/mixed: omnetpp improved (1.012→1.014), roms flat-to-slightly-better, but cactusADM dropped notably (1.060→1.035), and wrf/mcf each slipped marginally. The one-shot reprieve flag likely over-restricts cactusADM, where blocks legitimately get reused across multiple sweeps but not via genuine LLC hits before the flag resets, so the second rescue is wrongly blocked, losing the parent's benefit there while only marginally helping traffic-sensitive traces like omnetpp.
+
+Suggestion: instead of a strict one-shot gate, allow a small bounded counter (e.g., 2 reprieves) before requiring a genuine hit, recovering cactusADM's multi-pass reuse while still bounding mcf/wrf/milc false positives.

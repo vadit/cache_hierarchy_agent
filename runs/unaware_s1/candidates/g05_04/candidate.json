@@ -1,0 +1,127 @@
+{
+ "id": "g05_04",
+ "generation": 5,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "g04_01"
+ ],
+ "repairs": 0,
+ "response_text": "IDEA: Instead of freezing the block's `hot_bit` protection flag at fill time (which can permanently mis-protect/under-protect a block based on a single stale SHCT lookup), re-evaluate the SHiP prediction for the block's signature every time it gets an LLC hit, using the current IP of that hit. This lets a block that was inserted as \"cold\" but turns out genuinely reused regain protection as soon as its signature's SHCT counter improves, and conversely lets a block whose signature later degrades to \"dead\" lose protection, directly targeting the cactusADM/omnetpp regressions caused by the static gate.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"hot_bit per block\", \"entries\": 32768, \"bits_per_entry\": 1, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT table\", \"entries\": 16384, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 0.5},\n  {\"name\": \"Sampler table\", \"entries\": 1024, \"bits_per_entry\": 90, \"reads_per_access\": 1, \"writes_per_access\": 0.1}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n  uint8_t& get_hot(long set, long way);\n  bool predict_hot(uint32_t triggering_cpu, champsim::address ip);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  std::vector<uint8_t> hot_bit; // per-block: dynamically re-evaluated SHiP-predicted-live flag\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      hot_bit(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),\n      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\nuint8_t& CANDIDATE_POLICY::get_hot(long set, long way) { return hot_bit.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// Re-derive the SHiP \"predicted live\" status for a given IP using the\n// *current* state of the SHCT. This is used both at fill time and at hit\n// time so that a block's protection status can track the evolving\n// confidence of its signature rather than being frozen forever at fill.\nbool CANDIDATE_POLICY::predict_hot(uint32_t triggering_cpu, champsim::address ip)\n{\n  using namespace champsim::data::data_literals;\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n  bool predicted_dead = SHCT[triggering_cpu][SHCT_idx].is_max();\n  return !predicted_dead;\n}\n\n// find replacement victim\n//\n// Builds on the parent's \"protect reused blocks\" idea, but gates the\n// protection by the SHiP confidence, now re-evaluated dynamically (see\n// update_replacement_state) rather than frozen at fill time. A block is\n// only shielded from both direct eviction (tie-break among RRPV==maxRRPV\n// candidates) and from the aging-skip during the RRIP sweep if it is BOTH\n// reused (hit again in the LLC since fill) AND currently classified as\n// \"hot\" by the latest SHCT lookup for its most recent accessing IP. This\n// lets blocks regain or lose protection as their signature's predicted\n// usefulness changes over time, avoiding the pathology where a stale,\n// frozen cold classification (or a frozen hot classification that later\n// turns out wrong) causes either premature eviction of useful blocks or\n// indefinite lingering of now-useless ones.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int rrpv = *std::next(begin, w);\n      if (rrpv == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        bool protected_block = current_set[w].reused && get_hot(set, w);\n        if (!protected_block) {\n          victim = w;\n          break;\n        }\n      }\n    }\n    if (victim != -1)\n      return victim;\n    if (any_at_max != -1)\n      return any_at_max; // all maxRRPV candidates are protected; must still evict one\n\n    // No block has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max(cur_max, *std::next(begin, w));\n    int delta = maxRRPV - cur_max;\n    if (delta == 0)\n      delta = 1; // safety: force progress if something unexpected happened\n\n    bool progressed = false;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      bool protected_block = current_set[w].reused && get_hot(set, w);\n      if (!protected_block) {\n        *std::next(begin, w) += delta;\n        progressed = true;\n      }\n    }\n    if (!progressed) {\n      for (long w = 0; w < NUM_WAY; ++w)\n        *std::next(begin, w) += delta;\n    }\n  }\n\n  // Should not be reached, but guarantee a valid way is always returned.\n  return 0;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit) {\n    get_rrpv(set, way) = 0;\n    // Dynamically re-evaluate hot/cold classification on every hit using\n    // the current SHCT state and the IP of this access, instead of\n    // leaving the fill-time classification frozen forever.\n    if (access_type{type} != access_type::WRITE)\n      get_hot(set, way) = predict_hot(triggering_cpu, ip) ? 1 : 0;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    get_hot(set, way) = 0; // no PC signature available; not eligible for protection\n    return;\n  }\n\n  // SHIP prediction at fill time\n  bool hot = predict_hot(triggering_cpu, ip);\n\n  get_rrpv(set, way) = hot ? (maxRRPV - 1) : maxRRPV;\n  get_hot(set, way) = hot ? 1 : 0;\n}\n```",
+ "idea": "Instead of freezing the block's `hot_bit` protection flag at fill time (which can permanently mis-protect/under-protect a block based on a single stale SHCT lookup), re-evaluate the SHiP prediction for the block's signature every time it gets an LLC hit, using the current IP of that hit. This lets a block that was inserted as \"cold\" but turns out genuinely reused regain protection as soon as its signature's SHCT counter improves, and conversely lets a block whose signature later degrades to \"dead\" lose protection, directly targeting the cactusADM/omnetpp regressions caused by the static gate.",
+ "l2_policy": "lru",
+ "storage_bits": 239616,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "hot_bit per block",
+   "entries": 32768,
+   "bits_per_entry": 1,
+   "bits": 32768,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT table",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.5
+  },
+  {
+   "name": "Sampler table",
+   "entries": 1024,
+   "bits_per_entry": 90,
+   "bits": 92160,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.1
+  }
+ ],
+ "header": "#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n  uint8_t& get_hot(long set, long way);\n  bool predict_hot(uint32_t triggering_cpu, champsim::address ip);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  std::vector<uint8_t> hot_bit; // per-block: dynamically re-evaluated SHiP-predicted-live flag\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      hot_bit(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),\n      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\nuint8_t& CANDIDATE_POLICY::get_hot(long set, long way) { return hot_bit.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// Re-derive the SHiP \"predicted live\" status for a given IP using the\n// *current* state of the SHCT. This is used both at fill time and at hit\n// time so that a block's protection status can track the evolving\n// confidence of its signature rather than being frozen forever at fill.\nbool CANDIDATE_POLICY::predict_hot(uint32_t triggering_cpu, champsim::address ip)\n{\n  using namespace champsim::data::data_literals;\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n  bool predicted_dead = SHCT[triggering_cpu][SHCT_idx].is_max();\n  return !predicted_dead;\n}\n\n// find replacement victim\n//\n// Builds on the parent's \"protect reused blocks\" idea, but gates the\n// protection by the SHiP confidence, now re-evaluated dynamically (see\n// update_replacement_state) rather than frozen at fill time. A block is\n// only shielded from both direct eviction (tie-break among RRPV==maxRRPV\n// candidates) and from the aging-skip during the RRIP sweep if it is BOTH\n// reused (hit again in the LLC since fill) AND currently classified as\n// \"hot\" by the latest SHCT lookup for its most recent accessing IP. This\n// lets blocks regain or lose protection as their signature's predicted\n// usefulness changes over time, avoiding the pathology where a stale,\n// frozen cold classification (or a frozen hot classification that later\n// turns out wrong) causes either premature eviction of useful blocks or\n// indefinite lingering of now-useless ones.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int rrpv = *std::next(begin, w);\n      if (rrpv == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        bool protected_block = current_set[w].reused && get_hot(set, w);\n        if (!protected_block) {\n          victim = w;\n          break;\n        }\n      }\n    }\n    if (victim != -1)\n      return victim;\n    if (any_at_max != -1)\n      return any_at_max; // all maxRRPV candidates are protected; must still evict one\n\n    // No block has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max(cur_max, *std::next(begin, w));\n    int delta = maxRRPV - cur_max;\n    if (delta == 0)\n      delta = 1; // safety: force progress if something unexpected happened\n\n    bool progressed = false;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      bool protected_block = current_set[w].reused && get_hot(set, w);\n      if (!protected_block) {\n        *std::next(begin, w) += delta;\n        progressed = true;\n      }\n    }\n    if (!progressed) {\n      for (long w = 0; w < NUM_WAY; ++w)\n        *std::next(begin, w) += delta;\n    }\n  }\n\n  // Should not be reached, but guarantee a valid way is always returned.\n  return 0;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit) {\n    get_rrpv(set, way) = 0;\n    // Dynamically re-evaluate hot/cold classification on every hit using\n    // the current SHCT state and the IP of this access, instead of\n    // leaving the fill-time classification frozen forever.\n    if (access_type{type} != access_type::WRITE)\n      get_hot(set, way) = predict_hot(triggering_cpu, ip) ? 1 : 0;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    get_hot(set, way) = 0; // no PC signature available; not eligible for protection\n    return;\n  }\n\n  // SHIP prediction at fill time\n  bool hot = predict_hot(triggering_cpu, ip);\n\n  get_rrpv(set, way) = hot ? (maxRRPV - 1) : maxRRPV;\n  get_hot(set, way) = hot ? 1 : 0;\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g05_04/bin/cand_unaware_s1_g05_04",
+ "build_errors": "",
+ "score": {
+  "fitness": 1.035723117601526,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "471.omnetpp-188B",
+  "worst_speedup": 0.9468352467761914,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.0080244201940536,
+    "ipc": 2.060052698619567,
+    "llc_demand_mpki": 1.0141299898587,
+    "l2_demand_mpki": 1.9857899801421002,
+    "llc_back_inval_pki": 0.481299995187,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0911148162682107,
+    "ipc": 0.9856995789357538,
+    "llc_demand_mpki": 2.2454,
+    "l2_demand_mpki": 2.8124,
+    "llc_back_inval_pki": 2.54379,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.0725656313310028,
+    "ipc": 0.9777658112281754,
+    "llc_demand_mpki": 4.351619912967602,
+    "l2_demand_mpki": 5.264409894711802,
+    "llc_back_inval_pki": 4.683469906330602,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9925703160506424,
+    "ipc": 0.7645676669597101,
+    "llc_demand_mpki": 7.3741099262589005,
+    "l2_demand_mpki": 7.5617499243825,
+    "llc_back_inval_pki": 7.119499928805,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 0.9468352467761914,
+    "ipc": 0.3023831416420318,
+    "llc_demand_mpki": 18.24381945268542,
+    "l2_demand_mpki": 21.21896936343092,
+    "llc_back_inval_pki": 19.62391941128242,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.029022986085268,
+    "ipc": 0.5687554404654954,
+    "llc_demand_mpki": 18.07771927689123,
+    "l2_demand_mpki": 18.57780925688763,
+    "llc_back_inval_pki": 20.16579919336803,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9914163660327547,
+    "ipc": 0.6097123517415853,
+    "llc_demand_mpki": 28.630349427393014,
+    "l2_demand_mpki": 28.783979424320414,
+    "llc_back_inval_pki": 16.834459663310806,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.1707579536202533,
+    "ipc": 0.18169548830947188,
+    "llc_demand_mpki": 68.63039794108806,
+    "l2_demand_mpki": 77.83261766502147,
+    "llc_back_inval_pki": 96.87381709378549,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The dynamic re-evaluation helped overall (1.0303\u21921.0357), driven mainly by omnetpp (0.882\u21920.947) and mcf_s (1.141\u21921.171), since re-checking SHCT on each hit lets reused blocks that were initially mispredicted cold regain protection, and lets truly dead-leaning blocks stop being protected. It hurt cactusADM (1.127\u21921.073), likely because re-evaluation now revokes protection from blocks whose signature later looks dead but are still legitimately reused, causing premature eviction/back-invalidations. Suggestion: add hysteresis\u2014require two consecutive dead-leaning SHCT lookups (or a confidence threshold) before revoking hot_bit, so transient SHCT noise doesn't strip protection from cactusADM-style reuse patterns."
+}

@@ -1,0 +1,3 @@
+The change hurt overall (fitness dropped to 0.9785). It helped on cactusADM and mcf_s (better speedup, more back-invalidations tolerated due to high reuse), but badly hurt omnetpp, lbm, and wrf (large speedup losses with high back-invalidation PKI). Likely cause: by sparing reused blocks, non-reused blocks (including young/incoming lines) are evicted too aggressively, increasing inclusion-driven back-invalidations and victimizing blocks that would soon be reused, especially in streaming/thrashing workloads like lbm/omnetpp where "reused" status is noisy or stale.
+
+Suggestion: combine the reused bit with RRPV/aging decay (e.g., periodically reset reused flags or require reused AND low RRPV) so stale reused bits don't shield blocks indefinitely from eviction.

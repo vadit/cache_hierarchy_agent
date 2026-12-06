@@ -1,0 +1,334 @@
+IDEA: The parent's PSEL is trained by raw miss counts in the two leader-set groups, which treats every miss as equally informative even though misses that follow an eviction of a *reused* (i.e., recently hot) block are a much stronger signal that the current stall threshold is too aggressive/too lenient for that set's reuse pattern. We add a 1-bit-per-set "recently evicted a reused block" flag, set by find_victim whenever the chosen victim had reused==true (including the "all candidates reused" fallback), and consumed by update_replacement_state to double the PSEL increment/decrement on the next miss in that set. This weights the set-dueling feedback toward the decisions that actually mattered (protection being broken on a hot block), which should recover the small regressions on wrf/omnetpp/lbm without hurting mcf/cactusADM's gains, since those traces' PSEL updates are now dominated by their most diagnostic misses rather than diluted by routine cold misses.
+
+L2_POLICY: lru
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "PSEL counter", "entries": 1, "bits_per_entry": 10, "reads_per_access": 1, "writes_per_access": 0.05},
+  {"name": "per-set stall counter", "entries": 2048, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.3},
+  {"name": "SHIP signature history counter table", "entries": 16384, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "SHIP sampler (addr/ip/lru per entry)", "entries": 2048, "bits_per_entry": 72, "reads_per_access": 0.05, "writes_per_access": 0.05},
+  {"name": "recent-reused-evict flag per set", "entries": 2048, "bits_per_entry": 1, "reads_per_access": 0.1, "writes_per_access": 0.1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_SHIP_STALL_ADAPTIVE_H
+#define REPLACEMENT_SHIP_STALL_ADAPTIVE_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+#include "msl/bits.h"
+#include "msl/stat_methods.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+private:
+  int& get_rrpv(long set, long way);
+
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SHCT_SIZE = 16384;
+  static constexpr unsigned SHCT_PRIME = 16381;
+  static constexpr unsigned SHCT_MAX = 7;
+
+  // Two candidate stall-counter saturation thresholds, chosen per-set via
+  // set-dueling trained on real LLC hit/miss outcomes rather than a single
+  // fixed constant. STALL_AGGR forces a full aging sweep quickly (good for
+  // thrash-heavy sets like omnetpp); STALL_PATIENT allows reused blocks to
+  // camp longer before being forced to age (good for long-reuse sets like
+  // mcf/cactusADM).
+  static constexpr uint8_t STALL_AGGR = 3;
+  static constexpr uint8_t STALL_PATIENT = 7;
+
+  static constexpr uint16_t PSEL_MAX = 1023;
+  static constexpr uint16_t PSEL_MID = 512;
+
+  // sampler structure
+  class SAMPLER_class
+  {
+  public:
+    bool valid = false;
+    bool used = false;
+    champsim::address address{};
+    champsim::address ip{};
+    uint64_t last_used = 0;
+  };
+
+  long NUM_SET, NUM_WAY;
+  uint64_t access_count = 0;
+
+  // sampler
+  std::vector<SAMPLER_class> sampler;
+  std::vector<int> rrpv_values;
+  champsim::msl::categorizer<long> set_categorizer;
+  champsim::data::bits sampler_tag_bits;
+
+  // per-set stall counter bounding how many consecutive "protect reused
+  // blocks" aging rounds may occur before a set is forced to fully age
+  // (including reused blocks). Its effective saturation point is chosen
+  // per-set by the PSEL set-dueling mechanism below.
+  std::vector<uint8_t> stall_counter;
+
+  // Per-set 1-bit flag recording whether the most recent eviction from
+  // this set discarded a block that had been "reused" (i.e. a demand hit
+  // in the LLC since fill -- a hot/costly block). Used to weight the
+  // criticality of the PSEL set-dueling training signal: a miss that
+  // follows the eviction of a previously-reused block is a much stronger
+  // indictment of the current stall threshold than an ordinary cold miss.
+  std::vector<uint8_t> recent_reused_evict;
+
+  // set-dueling PSEL counter, trained directly from real LLC hit/miss
+  // outcomes observed in a small number of leader sets, weighted by the
+  // recent_reused_evict criticality flag.
+  uint16_t PSEL = PSEL_MID;
+
+  // prediction table structure
+  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  enum class leader_kind_t { AGGRESSIVE, PATIENT, FOLLOWER };
+  leader_kind_t leader_kind(long set) const;
+  uint8_t get_stall_max(long set) const;
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+
+  // use this function to print out your own stats at the end of simulation
+  // void replacement_final_stats() {}
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+#include "champsim.h"
+
+// initialize replacement state
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),
+      sampler_tag_bits(cache->OFFSET_BITS), stall_counter(static_cast<std::size_t>(NUM_SET), 0),
+      recent_reused_evict(static_cast<std::size_t>(NUM_SET), 0)
+{
+  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });
+}
+
+int& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+// Classify a set as one of two small dueling leader groups (1/64 of sets
+// each, non-overlapping) or as a follower that adopts whichever threshold
+// is currently winning according to PSEL.
+CANDIDATE_POLICY::leader_kind_t CANDIDATE_POLICY::leader_kind(long set) const
+{
+  long m = set & 63;
+  if (m == 0)
+    return leader_kind_t::AGGRESSIVE;
+  if (m == 32)
+    return leader_kind_t::PATIENT;
+  return leader_kind_t::FOLLOWER;
+}
+
+uint8_t CANDIDATE_POLICY::get_stall_max(long set) const
+{
+  switch (leader_kind(set)) {
+  case leader_kind_t::AGGRESSIVE:
+    return STALL_AGGR;
+  case leader_kind_t::PATIENT:
+    return STALL_PATIENT;
+  default:
+    // Follower sets: pick whichever threshold has produced fewer
+    // criticality-weighted misses recently across the leader sets. PSEL
+    // rises toward PSEL_MAX when the AGGRESSIVE leaders are outperforming
+    // (fewer weighted misses than PATIENT leaders), and falls toward 0
+    // otherwise.
+    return (PSEL >= PSEL_MID) ? STALL_AGGR : STALL_PATIENT;
+  }
+}
+
+// find replacement victim
+//
+// Same SRRIP/SHiP-lite base as the parent: among RRPV==maxRRPV candidates,
+// prefer evicting a block that was never reused in the LLC over one that
+// was (reused blocks are likely still hot in L2/L1, so evicting them
+// triggers a costly inclusion back-invalidation). When no block is yet at
+// maxRRPV, the aging sweep skips incrementing RRPV for reused blocks so
+// they age more slowly than never-reused SHiP-inserted blocks.
+//
+// A small per-set stall counter bounds how many consecutive times this
+// protection may be applied before we force a full aging sweep that also
+// ages reused blocks, so stale-but-reused blocks cannot camp forever. The
+// saturation point of that counter is chosen per-set by a PSEL set-dueling
+// mechanism trained on real LLC hit/miss outcomes, weighted by whether the
+// set's most recent eviction discarded a previously-reused ("hot") block
+// -- a much stronger signal about threshold quality than an ordinary cold
+// miss.
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                       champsim::address full_addr, access_type type)
+{
+  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  const uint8_t stall_max = get_stall_max(set);
+
+  for (int round = 0; round < 3; ++round) {
+    long victim = -1;
+    long any_at_max = -1;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      int rrpv = *std::next(begin, w);
+      if (rrpv == maxRRPV) {
+        if (any_at_max == -1)
+          any_at_max = w;
+        if (!current_set[w].reused) {
+          victim = w;
+          break;
+        }
+      }
+    }
+    if (victim != -1) {
+      recent_reused_evict[static_cast<std::size_t>(set)] = current_set[victim].reused ? 1 : 0;
+      return victim;
+    }
+    if (any_at_max != -1) {
+      // all maxRRPV candidates have been reused; must still evict one
+      recent_reused_evict[static_cast<std::size_t>(set)] = current_set[any_at_max].reused ? 1 : 0;
+      return any_at_max;
+    }
+
+    // No block has reached maxRRPV yet: age the set.
+    int cur_max = 0;
+    for (long w = 0; w < NUM_WAY; ++w)
+      cur_max = std::max(cur_max, *std::next(begin, w));
+    int delta = maxRRPV - cur_max;
+    if (delta == 0)
+      delta = 1; // safety: force progress if something unexpected happened
+
+    bool force_full_age = (stall_counter[static_cast<std::size_t>(set)] >= stall_max);
+
+    bool progressed = false;
+    if (!force_full_age) {
+      for (long w = 0; w < NUM_WAY; ++w) {
+        if (!current_set[w].reused) {
+          *std::next(begin, w) += delta;
+          progressed = true;
+        }
+      }
+    }
+
+    if (force_full_age || !progressed) {
+      // Either the stall budget for this set is exhausted, or every block
+      // in the set is reused: in both cases age everyone so progress is
+      // guaranteed and reused blocks eventually become evictable.
+      for (long w = 0; w < NUM_WAY; ++w)
+        *std::next(begin, w) += delta;
+      stall_counter[static_cast<std::size_t>(set)] = 0;
+    } else {
+      if (stall_counter[static_cast<std::size_t>(set)] < stall_max)
+        ++stall_counter[static_cast<std::size_t>(set)];
+    }
+  }
+
+  // Should not be reached, but guarantee a valid way is always returned.
+  recent_reused_evict[static_cast<std::size_t>(set)] = current_set[0].reused ? 1 : 0;
+  return 0;
+}
+
+// called on every cache hit and cache fill
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                    champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  using namespace champsim::data::data_literals;
+
+  // Train PSEL from ground-truth LLC hit/miss outcomes observed in the
+  // leader sets. More (criticality-weighted) misses on the AGGRESSIVE
+  // leaders pushes PSEL down (toward preferring PATIENT); more weighted
+  // misses on the PATIENT leaders pushes PSEL up (toward preferring
+  // AGGRESSIVE). A miss that follows the eviction of a block that had
+  // been reused (hot) in this set is weighted twice as heavily, since it
+  // is much stronger evidence that the active stall threshold mismanaged
+  // protection for this set's reuse pattern than an ordinary cold miss.
+  if (!hit) {
+    auto lk = leader_kind(set);
+    if (lk != leader_kind_t::FOLLOWER) {
+      int weight = recent_reused_evict[static_cast<std::size_t>(set)] ? 2 : 1;
+      int psel = PSEL;
+      if (lk == leader_kind_t::AGGRESSIVE)
+        psel -= weight;
+      else
+        psel += weight;
+      psel = std::max(0, std::min(static_cast<int>(PSEL_MAX), psel));
+      PSEL = static_cast<uint16_t>(psel);
+      recent_reused_evict[static_cast<std::size_t>(set)] = 0;
+    }
+  }
+
+  // update sampler
+  if (set_categorizer.get_sample_category(set) == 0) {
+    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);
+    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);
+    auto s_set_end = std::next(s_set_begin, NUM_WAY);
+
+    // check hit
+    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {
+      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);
+    });
+    if (match != s_set_end) {
+      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+      SHCT[triggering_cpu][SHCT_idx] -= 1;
+
+      match->used = true;
+    } else {
+      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });
+
+      if (!match->used) {
+        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+        SHCT[triggering_cpu][SHCT_idx] += 1;
+      }
+
+      match->valid = true;
+      match->address = full_addr;
+      match->ip = ip;
+      match->used = false;
+    }
+
+    // update LRU state
+    match->last_used = access_count++;
+  }
+
+  if (hit)
+    get_rrpv(set, way) = 0;
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                  access_type type)
+{
+  // handle writeback access
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    return;
+  }
+
+  using namespace champsim::data::data_literals;
+  // SHIP prediction
+  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+
+  get_rrpv(set, way) = maxRRPV - 1;
+  if (SHCT[triggering_cpu][SHCT_idx].is_max())
+    get_rrpv(set, way) = maxRRPV;
+}
+```

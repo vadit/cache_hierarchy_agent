@@ -1,0 +1,135 @@
+{
+ "id": "g01_06",
+ "generation": 1,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "seed_lru"
+ ],
+ "repairs": 0,
+ "response_text": "IDEA: Replace plain recency (LRU) with SHiP-style signature-based reuse prediction layered on SRRIP aging, using the LLC's own \"reused\" bit (hit-before-eviction) to train a small PC-signature table that predicts whether an incoming block will be re-referenced. To make the policy robust on streaming/thrashing traces (lbm, milc) where SHiP signatures are weak/neutral, add a light DRRIP-style set-dueling mechanism (SRRIP vs BRRIP insertion) that only kicks in when the signature prediction is inconclusive, giving strong predictions (clearly reused / clearly dead) priority and letting dueling pick the best generic insertion depth otherwise.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"Signature per block\", \"entries\": 32768, \"bits_per_entry\": 5, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT table\", \"entries\": 32, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 0.5},\n  {\"name\": \"PSEL counter\", \"entries\": 1, \"bits_per_entry\": 10, \"reads_per_access\": 0.05, \"writes_per_access\": 0.05},\n  {\"name\": \"BRRIP LFSR state\", \"entries\": 1, \"bits_per_entry\": 32, \"reads_per_access\": 1, \"writes_per_access\": 1}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_CANDIDATE_POLICY_H\n#define REPLACEMENT_CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\n  long NUM_SET;\n  long NUM_WAY;\n\n  // Per-block state\n  std::vector<uint8_t> rrpv;      // 2-bit RRPV, stored in uint8_t\n  std::vector<uint8_t> block_sig; // 5-bit signature, stored in uint8_t\n\n  // Signature history counter table (SHCT): 32 entries, 3-bit saturating counters\n  static constexpr int SHCT_SIZE = 32;\n  std::array<uint8_t, SHCT_SIZE> shct{};\n\n  // DRRIP set-dueling\n  uint16_t psel = 512; // 10-bit saturating counter, midpoint start\n  uint32_t lfsr_state = 0xACE1u;\n\n  static constexpr uint8_t MAX_RRPV = 3;\n\n  uint32_t compute_signature(champsim::address ip, access_type type) const;\n  bool is_srrip_leader(long set) const;\n  bool is_brrip_leader(long set) const;\n  bool rand_rare_event(); // returns true with probability 1/32\n\npublic:\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,\n                   champsim::address ip, champsim::address full_addr, access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                champsim::address victim_addr, access_type type, uint8_t hit);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                              champsim::address victim_addr, access_type type);\n  void replacement_final_stats();\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      rrpv(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), MAX_RRPV),\n      block_sig(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), 0)\n{\n  shct.fill(3); // neutral starting value (mid of 0-7 range, biased slightly toward dead since 3-bit max is 7)\n}\n\nuint32_t CANDIDATE_POLICY::compute_signature(champsim::address ip, access_type type) const\n{\n  if (access_type{type} == access_type::WRITE) {\n    return 31; // dedicated bucket for writebacks (ip is not meaningful for these)\n  }\n  uint64_t raw = ip.to<uint64_t>();\n  uint32_t h = static_cast<uint32_t>((raw >> 2) ^ (raw >> 7) ^ (raw >> 13));\n  uint32_t sig = h & 0x1Fu;\n  return sig;\n}\n\nbool CANDIDATE_POLICY::is_srrip_leader(long set) const\n{\n  // every 64th set, offset 0\n  return (set % 64) == 0;\n}\n\nbool CANDIDATE_POLICY::is_brrip_leader(long set) const\n{\n  // every 64th set, offset 32\n  return (set % 64) == 32;\n}\n\nbool CANDIDATE_POLICY::rand_rare_event()\n{\n  // simple xorshift32\n  lfsr_state ^= lfsr_state << 13;\n  lfsr_state ^= lfsr_state >> 17;\n  lfsr_state ^= lfsr_state << 5;\n  return (lfsr_state & 0x1Fu) == 0; // probability 1/32\n}\n\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,\n                                   champsim::address ip, champsim::address full_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)instr_id;\n  (void)ip;\n  (void)full_addr;\n  (void)type;\n\n  auto base = static_cast<std::size_t>(set * NUM_WAY);\n\n  long victim = -1;\n  while (victim < 0) {\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (rrpv[base + static_cast<std::size_t>(w)] == MAX_RRPV) {\n        victim = w;\n        break;\n      }\n    }\n    if (victim < 0) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        if (rrpv[base + static_cast<std::size_t>(w)] < MAX_RRPV) {\n          rrpv[base + static_cast<std::size_t>(w)]++;\n        }\n      }\n    }\n  }\n\n  // Train SHCT using the outcome of the block we are about to evict.\n  std::size_t idx = base + static_cast<std::size_t>(victim);\n  uint8_t sig = block_sig[idx];\n  if (sig < SHCT_SIZE) {\n    bool was_reused = current_set[victim].valid && current_set[victim].reused;\n    if (was_reused) {\n      if (shct[sig] < 7) {\n        shct[sig]++;\n      }\n    } else {\n      if (shct[sig] > 0) {\n        shct[sig]--;\n      }\n    }\n  }\n\n  return victim;\n}\n\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  (void)triggering_cpu;\n  (void)full_addr;\n  (void)ip;\n  (void)victim_addr;\n\n  if (hit) {\n    if (access_type{type} != access_type::WRITE) {\n      auto idx = static_cast<std::size_t>(set * NUM_WAY + way);\n      rrpv[idx] = 0;\n    }\n    return;\n  }\n\n  // Miss: use for DRRIP PSEL training in leader sets.\n  if (is_srrip_leader(set)) {\n    if (psel < 1023) {\n      ++psel;\n    }\n  } else if (is_brrip_leader(set)) {\n    if (psel > 0) {\n      --psel;\n    }\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                              champsim::address victim_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)full_addr;\n  (void)victim_addr;\n\n  auto idx = static_cast<std::size_t>(set * NUM_WAY + way);\n  uint32_t sig = compute_signature(ip, type);\n  block_sig[idx] = static_cast<uint8_t>(sig);\n\n  uint8_t ctr = shct[sig];\n\n  uint8_t insertion_rrpv;\n  if (ctr >= 6) {\n    insertion_rrpv = 0; // strong reuse predicted\n  } else if (ctr == 0) {\n    insertion_rrpv = MAX_RRPV; // predicted dead, evict fast\n  } else {\n    // Neutral prediction: fall back to DRRIP set-dueling decision.\n    bool use_brrip;\n    if (is_srrip_leader(set)) {\n      use_brrip = false;\n    } else if (is_brrip_leader(set)) {\n      use_brrip = true;\n    } else {\n      use_brrip = (psel >= 512);\n    }\n\n    if (use_brrip) {\n      insertion_rrpv = rand_rare_event() ? static_cast<uint8_t>(MAX_RRPV - 1) : MAX_RRPV;\n    } else {\n      insertion_rrpv = static_cast<uint8_t>(MAX_RRPV - 1);\n    }\n  }\n\n  rrpv[idx] = insertion_rrpv;\n}\n\nvoid CANDIDATE_POLICY::replacement_final_stats() {}\n```",
+ "idea": "Replace plain recency (LRU) with SHiP-style signature-based reuse prediction layered on SRRIP aging, using the LLC's own \"reused\" bit (hit-before-eviction) to train a small PC-signature table that predicts whether an incoming block will be re-referenced. To make the policy robust on streaming/thrashing traces (lbm, milc) where SHiP signatures are weak/neutral, add a light DRRIP-style set-dueling mechanism (SRRIP vs BRRIP insertion) that only kicks in when the signature prediction is inconclusive, giving strong predictions (clearly reused / clearly dead) priority and letting dueling pick the best generic insertion depth otherwise.",
+ "l2_policy": "lru",
+ "storage_bits": 229514,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "Signature per block",
+   "entries": 32768,
+   "bits_per_entry": 5,
+   "bits": 163840,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT table",
+   "entries": 32,
+   "bits_per_entry": 3,
+   "bits": 96,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.5
+  },
+  {
+   "name": "PSEL counter",
+   "entries": 1,
+   "bits_per_entry": 10,
+   "bits": 10,
+   "reads_per_access": 0.05,
+   "writes_per_access": 0.05
+  },
+  {
+   "name": "BRRIP LFSR state",
+   "entries": 1,
+   "bits_per_entry": 32,
+   "bits": 32,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  }
+ ],
+ "header": "#ifndef REPLACEMENT_CANDIDATE_POLICY_H\n#define REPLACEMENT_CANDIDATE_POLICY_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\n  long NUM_SET;\n  long NUM_WAY;\n\n  // Per-block state\n  std::vector<uint8_t> rrpv;      // 2-bit RRPV, stored in uint8_t\n  std::vector<uint8_t> block_sig; // 5-bit signature, stored in uint8_t\n\n  // Signature history counter table (SHCT): 32 entries, 3-bit saturating counters\n  static constexpr int SHCT_SIZE = 32;\n  std::array<uint8_t, SHCT_SIZE> shct{};\n\n  // DRRIP set-dueling\n  uint16_t psel = 512; // 10-bit saturating counter, midpoint start\n  uint32_t lfsr_state = 0xACE1u;\n\n  static constexpr uint8_t MAX_RRPV = 3;\n\n  uint32_t compute_signature(champsim::address ip, access_type type) const;\n  bool is_srrip_leader(long set) const;\n  bool is_brrip_leader(long set) const;\n  bool rand_rare_event(); // returns true with probability 1/32\n\npublic:\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,\n                   champsim::address ip, champsim::address full_addr, access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                champsim::address victim_addr, access_type type, uint8_t hit);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                              champsim::address victim_addr, access_type type);\n  void replacement_final_stats();\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      rrpv(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), MAX_RRPV),\n      block_sig(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), 0)\n{\n  shct.fill(3); // neutral starting value (mid of 0-7 range, biased slightly toward dead since 3-bit max is 7)\n}\n\nuint32_t CANDIDATE_POLICY::compute_signature(champsim::address ip, access_type type) const\n{\n  if (access_type{type} == access_type::WRITE) {\n    return 31; // dedicated bucket for writebacks (ip is not meaningful for these)\n  }\n  uint64_t raw = ip.to<uint64_t>();\n  uint32_t h = static_cast<uint32_t>((raw >> 2) ^ (raw >> 7) ^ (raw >> 13));\n  uint32_t sig = h & 0x1Fu;\n  return sig;\n}\n\nbool CANDIDATE_POLICY::is_srrip_leader(long set) const\n{\n  // every 64th set, offset 0\n  return (set % 64) == 0;\n}\n\nbool CANDIDATE_POLICY::is_brrip_leader(long set) const\n{\n  // every 64th set, offset 32\n  return (set % 64) == 32;\n}\n\nbool CANDIDATE_POLICY::rand_rare_event()\n{\n  // simple xorshift32\n  lfsr_state ^= lfsr_state << 13;\n  lfsr_state ^= lfsr_state >> 17;\n  lfsr_state ^= lfsr_state << 5;\n  return (lfsr_state & 0x1Fu) == 0; // probability 1/32\n}\n\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,\n                                   champsim::address ip, champsim::address full_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)instr_id;\n  (void)ip;\n  (void)full_addr;\n  (void)type;\n\n  auto base = static_cast<std::size_t>(set * NUM_WAY);\n\n  long victim = -1;\n  while (victim < 0) {\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (rrpv[base + static_cast<std::size_t>(w)] == MAX_RRPV) {\n        victim = w;\n        break;\n      }\n    }\n    if (victim < 0) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        if (rrpv[base + static_cast<std::size_t>(w)] < MAX_RRPV) {\n          rrpv[base + static_cast<std::size_t>(w)]++;\n        }\n      }\n    }\n  }\n\n  // Train SHCT using the outcome of the block we are about to evict.\n  std::size_t idx = base + static_cast<std::size_t>(victim);\n  uint8_t sig = block_sig[idx];\n  if (sig < SHCT_SIZE) {\n    bool was_reused = current_set[victim].valid && current_set[victim].reused;\n    if (was_reused) {\n      if (shct[sig] < 7) {\n        shct[sig]++;\n      }\n    } else {\n      if (shct[sig] > 0) {\n        shct[sig]--;\n      }\n    }\n  }\n\n  return victim;\n}\n\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  (void)triggering_cpu;\n  (void)full_addr;\n  (void)ip;\n  (void)victim_addr;\n\n  if (hit) {\n    if (access_type{type} != access_type::WRITE) {\n      auto idx = static_cast<std::size_t>(set * NUM_WAY + way);\n      rrpv[idx] = 0;\n    }\n    return;\n  }\n\n  // Miss: use for DRRIP PSEL training in leader sets.\n  if (is_srrip_leader(set)) {\n    if (psel < 1023) {\n      ++psel;\n    }\n  } else if (is_brrip_leader(set)) {\n    if (psel > 0) {\n      --psel;\n    }\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                              champsim::address victim_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)full_addr;\n  (void)victim_addr;\n\n  auto idx = static_cast<std::size_t>(set * NUM_WAY + way);\n  uint32_t sig = compute_signature(ip, type);\n  block_sig[idx] = static_cast<uint8_t>(sig);\n\n  uint8_t ctr = shct[sig];\n\n  uint8_t insertion_rrpv;\n  if (ctr >= 6) {\n    insertion_rrpv = 0; // strong reuse predicted\n  } else if (ctr == 0) {\n    insertion_rrpv = MAX_RRPV; // predicted dead, evict fast\n  } else {\n    // Neutral prediction: fall back to DRRIP set-dueling decision.\n    bool use_brrip;\n    if (is_srrip_leader(set)) {\n      use_brrip = false;\n    } else if (is_brrip_leader(set)) {\n      use_brrip = true;\n    } else {\n      use_brrip = (psel >= 512);\n    }\n\n    if (use_brrip) {\n      insertion_rrpv = rand_rare_event() ? static_cast<uint8_t>(MAX_RRPV - 1) : MAX_RRPV;\n    } else {\n      insertion_rrpv = static_cast<uint8_t>(MAX_RRPV - 1);\n    }\n  }\n\n  rrpv[idx] = insertion_rrpv;\n}\n\nvoid CANDIDATE_POLICY::replacement_final_stats() {}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g01_06/bin/cand_unaware_s1_g01_06",
+ "build_errors": "",
+ "score": {
+  "fitness": 0.9103764046877282,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "470.lbm-1274B",
+  "worst_speedup": 0.7766890103421795,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 0.9361115741846256,
+    "ipc": 1.9130877545970637,
+    "llc_demand_mpki": 1.2284899877151,
+    "l2_demand_mpki": 1.954699980453,
+    "llc_back_inval_pki": 1.2299999877,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0736045417432958,
+    "ipc": 0.9698810143182467,
+    "llc_demand_mpki": 2.25704,
+    "l2_demand_mpki": 2.82017,
+    "llc_back_inval_pki": 2.91918,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 0.8769454587862429,
+    "ipc": 0.7994357294937224,
+    "llc_demand_mpki": 5.851999882960003,
+    "l2_demand_mpki": 6.834109863317803,
+    "llc_back_inval_pki": 12.064929758701405,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.8987943237275138,
+    "ipc": 0.6923328937573369,
+    "llc_demand_mpki": 8.6764899132351,
+    "l2_demand_mpki": 8.677399913226001,
+    "llc_back_inval_pki": 12.491759875082401,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 0.8236425643218779,
+    "ipc": 0.26304008753132035,
+    "llc_demand_mpki": 22.106999115720036,
+    "l2_demand_mpki": 23.731109050755638,
+    "llc_back_inval_pki": 31.26582874936685,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.0030031864137703,
+    "ipc": 0.5543739321580022,
+    "llc_demand_mpki": 18.47432,
+    "l2_demand_mpki": 18.55701,
+    "llc_back_inval_pki": 25.76019,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.7766890103421795,
+    "ipc": 0.47765691518948483,
+    "llc_demand_mpki": 39.00973921980522,
+    "l2_demand_mpki": 39.00973921980522,
+    "llc_back_inval_pki": 56.68883886622323,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 0.9282711008361344,
+    "ipc": 0.14406280173322644,
+    "llc_demand_mpki": 79.98622760041317,
+    "l2_demand_mpki": 80.86766757396998,
+    "llc_back_inval_pki": 128.88876613333701,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The change mostly hurt: overall fitness dropped to 0.9104. It helped only on 654.roms_s (+7.4%) and was neutral on 433.milc (~1.0). It hurt significantly on 470.lbm (-22%), 471.omnetpp (-17.6%), 436.cactusADM (-12.3%), 481.wrf (-10.1%), 605.mcf_s (-7.2%), and 435.gromacs (-6.4%). High back-invalidations-per-hit ratios (e.g., lbm 56.7/39.0, mcf 128.9/80.0) suggest SHiP signatures are mispredicting \"reused\" on streaming/pointer-chasing workloads, causing premature eviction of useful lines and extra invalidations. Suggestion: widen/strengthen the dueling trigger so BRRIP/SRRIP dueling overrides SHiP more often on high-MPKI sets, and add signature confidence thresholds before trusting \"dead\" predictions."
+}

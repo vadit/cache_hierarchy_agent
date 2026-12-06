@@ -1,0 +1,127 @@
+{
+ "id": "g04_02",
+ "generation": 4,
+ "status": "evaluated",
+ "operator": "mutate",
+ "parents": [
+  "g03_01"
+ ],
+ "repairs": 0,
+ "response_text": "IDEA: The parent's unconditional \"skip aging for reused blocks\" can let reused-but-now-stale blocks camp in a set almost indefinitely (they only get evicted when *every* way in the set is simultaneously reused), which pathologically starves replacement on thrash-heavy sets like omnetpp's. Add a tiny per-set 2-bit \"stall counter\" that counts how many consecutive protected-aging rounds have occurred for that set; once it saturates, the next aging round is forced to age *all* ways (including reused ones) and the counter resets, guaranteeing reused blocks eventually climb to RRPV-max and become evictable instead of camping forever, while still giving them strong short-term protection on sets where that protection is actually valuable (mcf, cactusADM).\n\nL2_POLICY: lru\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT table\", \"entries\": 16384, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 0.5},\n  {\"name\": \"Sampler entries (valid+used+addr tag+ip tag+recency)\", \"entries\": 1024, \"bits_per_entry\": 42, \"reads_per_access\": 0.05, \"writes_per_access\": 0.05},\n  {\"name\": \"Per-set stall counter\", \"entries\": 2048, \"bits_per_entry\": 2, \"reads_per_access\": 0.3, \"writes_per_access\": 0.2}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_SHIP_STALL_H\n#define REPLACEMENT_SHIP_STALL_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n  static constexpr uint8_t STALL_MAX = 3; // 2-bit saturating counter cap\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // per-set counter bounding how many consecutive \"protect reused blocks\"\n  // aging rounds may occur before a set is forced to fully age (including\n  // reused blocks), preventing stale-but-reused blocks from camping forever.\n  std::vector<uint8_t> stall_counter;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS), stall_counter(static_cast<std::size_t>(NUM_SET), 0)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\n//\n// Same SRRIP/SHiP-lite base as the parent: among RRPV==maxRRPV candidates,\n// prefer evicting a block that was never reused in the LLC over one that\n// was (reused blocks are likely still hot in L2/L1, so evicting them\n// triggers a costly inclusion back-invalidation). When no block is yet at\n// maxRRPV, the aging sweep skips incrementing RRPV for reused blocks so\n// they age more slowly than never-reused SHiP-inserted blocks.\n//\n// New: a small per-set 2-bit \"stall counter\" bounds how many consecutive\n// times this protection may be applied to a given set before we force a\n// full aging sweep that also ages reused blocks. This prevents a stale\n// but once-reused block from camping in a heavily-pressured set almost\n// indefinitely (previously it could only be evicted once *every* way in\n// the set was simultaneously reused), which was shown to hurt traces like\n// omnetpp with high churn and many reused-but-low-value lines.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int rrpv = *std::next(begin, w);\n      if (rrpv == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        if (!current_set[w].reused) {\n          victim = w;\n          break;\n        }\n      }\n    }\n    if (victim != -1)\n      return victim;\n    if (any_at_max != -1)\n      return any_at_max; // all maxRRPV candidates have been reused; must still evict one\n\n    // No block has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max(cur_max, *std::next(begin, w));\n    int delta = maxRRPV - cur_max;\n    if (delta == 0)\n      delta = 1; // safety: force progress if something unexpected happened\n\n    bool force_full_age = (stall_counter[static_cast<std::size_t>(set)] >= STALL_MAX);\n\n    bool progressed = false;\n    if (!force_full_age) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        if (!current_set[w].reused) {\n          *std::next(begin, w) += delta;\n          progressed = true;\n        }\n      }\n    }\n\n    if (force_full_age || !progressed) {\n      // Either the stall budget for this set is exhausted, or every block\n      // in the set is reused: in both cases age everyone so progress is\n      // guaranteed and reused blocks eventually become evictable.\n      for (long w = 0; w < NUM_WAY; ++w)\n        *std::next(begin, w) += delta;\n      stall_counter[static_cast<std::size_t>(set)] = 0;\n    } else {\n      if (stall_counter[static_cast<std::size_t>(set)] < STALL_MAX)\n        ++stall_counter[static_cast<std::size_t>(set)];\n    }\n  }\n\n  // Should not be reached, but guarantee a valid way is always returned.\n  return 0;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n```",
+ "idea": "The parent's unconditional \"skip aging for reused blocks\" can let reused-but-now-stale blocks camp in a set almost indefinitely (they only get evicted when *every* way in the set is simultaneously reused), which pathologically starves replacement on thrash-heavy sets like omnetpp's. Add a tiny per-set 2-bit \"stall counter\" that counts how many consecutive protected-aging rounds have occurred for that set; once it saturates, the next aging round is forced to age *all* ways (including reused ones) and the counter resets, guaranteeing reused blocks eventually climb to RRPV-max and become evictable instead of camping forever, while still giving them strong short-term protection on sets where that protection is actually valuable (mcf, cactusADM).",
+ "l2_policy": "lru",
+ "storage_bits": 161792,
+ "storage_table": [
+  {
+   "name": "RRPV per block",
+   "entries": 32768,
+   "bits_per_entry": 2,
+   "bits": 65536,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT table",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.5
+  },
+  {
+   "name": "Sampler entries (valid+used+addr tag+ip tag+recency)",
+   "entries": 1024,
+   "bits_per_entry": 42,
+   "bits": 43008,
+   "reads_per_access": 0.05,
+   "writes_per_access": 0.05
+  },
+  {
+   "name": "Per-set stall counter",
+   "entries": 2048,
+   "bits_per_entry": 2,
+   "bits": 4096,
+   "reads_per_access": 0.3,
+   "writes_per_access": 0.2
+  }
+ ],
+ "header": "#ifndef REPLACEMENT_SHIP_STALL_H\n#define REPLACEMENT_SHIP_STALL_H\n\n#include <array>\n#include <cstdint>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n  static constexpr uint8_t STALL_MAX = 3; // 2-bit saturating counter cap\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // per-set counter bounding how many consecutive \"protect reused blocks\"\n  // aging rounds may occur before a set is forced to fully age (including\n  // reused blocks), preventing stale-but-reused blocks from camping forever.\n  std::vector<uint8_t> stall_counter;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV), set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS), stall_counter(static_cast<std::size_t>(NUM_SET), 0)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\n//\n// Same SRRIP/SHiP-lite base as the parent: among RRPV==maxRRPV candidates,\n// prefer evicting a block that was never reused in the LLC over one that\n// was (reused blocks are likely still hot in L2/L1, so evicting them\n// triggers a costly inclusion back-invalidation). When no block is yet at\n// maxRRPV, the aging sweep skips incrementing RRPV for reused blocks so\n// they age more slowly than never-reused SHiP-inserted blocks.\n//\n// New: a small per-set 2-bit \"stall counter\" bounds how many consecutive\n// times this protection may be applied to a given set before we force a\n// full aging sweep that also ages reused blocks. This prevents a stale\n// but once-reused block from camping in a heavily-pressured set almost\n// indefinitely (previously it could only be evicted once *every* way in\n// the set was simultaneously reused), which was shown to hurt traces like\n// omnetpp with high churn and many reused-but-low-value lines.\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n\n  for (int round = 0; round < 3; ++round) {\n    long victim = -1;\n    long any_at_max = -1;\n    for (long w = 0; w < NUM_WAY; ++w) {\n      int rrpv = *std::next(begin, w);\n      if (rrpv == maxRRPV) {\n        if (any_at_max == -1)\n          any_at_max = w;\n        if (!current_set[w].reused) {\n          victim = w;\n          break;\n        }\n      }\n    }\n    if (victim != -1)\n      return victim;\n    if (any_at_max != -1)\n      return any_at_max; // all maxRRPV candidates have been reused; must still evict one\n\n    // No block has reached maxRRPV yet: age the set.\n    int cur_max = 0;\n    for (long w = 0; w < NUM_WAY; ++w)\n      cur_max = std::max(cur_max, *std::next(begin, w));\n    int delta = maxRRPV - cur_max;\n    if (delta == 0)\n      delta = 1; // safety: force progress if something unexpected happened\n\n    bool force_full_age = (stall_counter[static_cast<std::size_t>(set)] >= STALL_MAX);\n\n    bool progressed = false;\n    if (!force_full_age) {\n      for (long w = 0; w < NUM_WAY; ++w) {\n        if (!current_set[w].reused) {\n          *std::next(begin, w) += delta;\n          progressed = true;\n        }\n      }\n    }\n\n    if (force_full_age || !progressed) {\n      // Either the stall budget for this set is exhausted, or every block\n      // in the set is reused: in both cases age everyone so progress is\n      // guaranteed and reused blocks eventually become evictable.\n      for (long w = 0; w < NUM_WAY; ++w)\n        *std::next(begin, w) += delta;\n      stall_counter[static_cast<std::size_t>(set)] = 0;\n    } else {\n      if (stall_counter[static_cast<std::size_t>(set)] < STALL_MAX)\n        ++stall_counter[static_cast<std::size_t>(set)];\n    }\n  }\n\n  // Should not be reached, but guarantee a valid way is always returned.\n  return 0;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n\n  get_rrpv(set, way) = maxRRPV - 1;\n  if (SHCT[triggering_cpu][SHCT_idx].is_max())\n    get_rrpv(set, way) = maxRRPV;\n}\n",
+ "failure": "",
+ "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/unaware_s1/candidates/g04_02/bin/cand_unaware_s1_g04_02",
+ "build_errors": "",
+ "score": {
+  "fitness": 1.0388719365487304,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "471.omnetpp-188B",
+  "worst_speedup": 0.9780113238095162,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.016241724936908,
+    "ipc": 2.076846022741256,
+    "llc_demand_mpki": 0.9875499901245001,
+    "l2_demand_mpki": 1.9586399804136,
+    "llc_back_inval_pki": 0.33193999668060004,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.095491185832474,
+    "ipc": 0.9896531368679204,
+    "llc_demand_mpki": 2.1661,
+    "l2_demand_mpki": 2.81248,
+    "llc_back_inval_pki": 2.59702,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.133140450309504,
+    "ipc": 1.0329866623242663,
+    "llc_demand_mpki": 3.9624799603752003,
+    "l2_demand_mpki": 5.2095799479042,
+    "llc_back_inval_pki": 4.4099399559006,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9928139710386327,
+    "ipc": 0.7647553521268952,
+    "llc_demand_mpki": 7.4333799256662,
+    "l2_demand_mpki": 7.5688599243114005,
+    "llc_back_inval_pki": 6.8161099318389,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 0.9780113238095162,
+    "ipc": 0.31233959409720646,
+    "llc_demand_mpki": 17.75096,
+    "l2_demand_mpki": 21.28531,
+    "llc_back_inval_pki": 15.11498,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.0291467956824383,
+    "ipc": 0.5688238717667633,
+    "llc_demand_mpki": 18.07583927696643,
+    "l2_demand_mpki": 18.57819925687203,
+    "llc_back_inval_pki": 20.17303919307843,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9956430836129122,
+    "ipc": 0.6123117459055709,
+    "llc_demand_mpki": 28.456309430873812,
+    "l2_demand_mpki": 28.641159427176813,
+    "llc_back_inval_pki": 15.254009694919807,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.0809701307239,
+    "ipc": 0.16776088955235857,
+    "llc_demand_mpki": 70.02630789921076,
+    "l2_demand_mpki": 83.78282748651517,
+    "llc_back_inval_pki": 35.046138948615834,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "insight": "The stall-counter change helped overall (fitness 1.0324\u21921.0389), mainly by fixing omnetpp (0.887\u21920.978), where unconditional camping of reused blocks was starving replacement in thrash-heavy sets\u2014forced aging frees up victims. Gromacs, wrf, lbm also ticked up slightly. However mcf regressed noticeably (1.141\u21921.081) and cactusADM dipped slightly, likely because mcf's high reuse/thrash pattern needs longer protection than the fixed saturation window allows, now evicting still-useful reused blocks prematurely. Suggestion: make the stall-counter threshold adaptive (e.g., via set-dueling or miss-rate feedback) rather than a fixed 2-bit saturation, so mcf-like sets get longer protection while omnetpp-like sets still force aging quickly."
+}

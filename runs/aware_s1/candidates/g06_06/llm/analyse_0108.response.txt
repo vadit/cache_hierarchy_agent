@@ -1,0 +1,5 @@
+**Net effect:** Slightly negative (fitness 1.0238 vs 1.0288). The credit-gated reprieve helped exactly where intended—lbm and roms improved (0.989→0.995, 1.069→1.076)—confirming that throttling wasted reprieves on streaming traces pays off. But it hurt cactusADM, wrf, mcf, and omnetpp (all down), the traces the design explicitly meant to keep "fully active."
+
+**Likely reason:** The single *global* credit counter mixes outcome signals across all blocks/phases within a trace. Early wasted reprieves (even transient ones) drain credit and throttle the mechanism before it reaches the later phases of mcf/cactusADM/wrf where reprieves would actually pay off—i.e., the counter has no locality, so one region's bad luck suppresses a different region's good opportunity.
+
+**Suggestion:** Replace the single global counter with a small set of per-set (or per-PC/region) credit counters so throttling decisions are localized and don't let one trace phase's bad reprieve statistics suppress beneficial reprieves elsewhere in the same trace.

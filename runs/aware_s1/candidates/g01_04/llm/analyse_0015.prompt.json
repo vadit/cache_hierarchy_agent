@@ -1,0 +1,10 @@
+[
+ {
+  "role": "system",
+  "content": "You are a computer architect analysing cache replacement experiments. Be concise and specific."
+ },
+ {
+  "role": "user",
+  "content": "A new LLC replacement policy was derived from a parent and simulated.\n\nParent: seed_srrip, fitness 0.9019. Idea: The repository srrip policy (baseline bl08_incl_l2lru512k_llcsrrip).\nNew: g01_04, fitness 1.0049. Idea: Keep SRRIP aging but add a PC-based SHiP-lite reuse predictor (5-bit PC signature \u2192 32-entry 3-bit SHCT, trained at eviction time from the LLC's own `reused` bit) to choose near- vs far-insertion RRPV, directly fixing SRRIP's blind fixed-distance insertion. On top of that, before actually evicting the chosen victim, issue one cheap `upper_resident` query to the L2/L1 view; if the candidate is still cached above (i.e. the LLC would otherwise silently back-invalidate a block the upper levels are actively using), give it one extra RRPV-aging round instead of evicting it, which should sharply cut the high back-invalidation rates seen on lbm/mcf/cactusADM while costing at most 2 upper-level queries per eviction.\n\n| Trace | Parent speedup | New speedup | New LLC MPKI | New back-invalidations PKI |\n|---|---|---|---|---|\n| 435.gromacs-228B | 0.926 | 1.014 | 1.01 | 0.06 |\n| 654.roms_s-1613B | 1.071 | 1.005 | 2.76 | 0.10 |\n| 436.cactusADM-1804B | 0.870 | 1.029 | 4.77 | 0.15 |\n| 481.wrf-1281B | 0.889 | 0.996 | 7.33 | 0.38 |\n| 471.omnetpp-188B | 0.798 | 1.004 | 16.77 | 0.79 |\n| 433.milc-337B | 1.003 | 0.995 | 18.55 | 1.31 |\n| 470.lbm-1274B | 0.773 | 0.995 | 28.44 | 4.87 |\n| 605.mcf_s-1644B | 0.922 | 1.002 | 74.09 | 17.16 |\n\nIn at most 100 words of plain text: say whether the change helped, on which traces it helped or hurt and the most likely reason,\nand one concrete suggestion for the next modification."
+ }
+]

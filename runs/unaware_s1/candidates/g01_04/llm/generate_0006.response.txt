@@ -1,0 +1,150 @@
+IDEA: Replace plain SRRIP insertion/aging with a lightweight SHiP-style dead-block predictor. Each block records a 5-bit PC signature at fill time; a small 32-entry, 2-bit saturating-counter table (SHCT) is trained at eviction time using the hardware-provided `reused` bit (which reflects LLC-level reuse even though L1/L2 hits are invisible), incrementing the signature's counter if the evicted block was reused in the LLC and decrementing otherwise. New fills are inserted at RRPV = MAX_RRPV − SHCT[sig], so PCs that historically produce LLC-reused blocks get near-immediate (low RRPV) insertion while PCs that historically produce dead-on-arrival blocks (streaming/scan patterns like lbm, mcf, omnetpp) are inserted far from MRU and evicted quickly, freeing capacity for blocks that will actually be reused. This targets exactly the traces where plain SRRIP loses most (470.lbm, 471.omnetpp, 605.mcf_s, 436.cactusADM) by giving the replacement decision a PC-based reuse signal instead of uniform distant insertion.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Signature per block", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "SHCT table", "entries": 32, "bits_per_entry": 2, "reads_per_access": 0.5, "writes_per_access": 0.3}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+
+struct CANDIDATE_POLICY : public champsim::modules::replacement {
+  const long NUM_SET;
+  const long NUM_WAY;
+
+  static constexpr uint8_t MAX_RRPV = 3;
+  static constexpr std::size_t SIG_BITS = 5;
+  static constexpr std::size_t SIG_SIZE = 1u << SIG_BITS; // 32 entries
+  static constexpr uint32_t SIG_MASK = static_cast<uint32_t>(SIG_SIZE - 1);
+
+  std::vector<uint8_t> rrpv;  // NUM_SET * NUM_WAY
+  std::vector<uint8_t> sig;   // NUM_SET * NUM_WAY (per-block stored signature)
+  std::vector<uint8_t> shct;  // SIG_SIZE 2-bit saturating counters
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+  CANDIDATE_POLICY(CACHE* cache, long sets_, long ways_);
+
+  [[nodiscard]] std::size_t idx(long set, long way) const { return static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way); }
+  static uint32_t compute_sig(champsim::address ip);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                              champsim::address victim_addr, access_type type);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache) : CANDIDATE_POLICY(cache, cache->NUM_SET, cache->NUM_WAY) {}
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache, long sets_, long ways_)
+    : replacement(cache), NUM_SET(sets_), NUM_WAY(ways_),
+      rrpv(static_cast<std::size_t>(sets_) * static_cast<std::size_t>(ways_), MAX_RRPV),
+      sig(static_cast<std::size_t>(sets_) * static_cast<std::size_t>(ways_), 0),
+      shct(SIG_SIZE, 1) // start weakly "not reused" but not maximally dead
+{
+}
+
+uint32_t CANDIDATE_POLICY::compute_sig(champsim::address ip)
+{
+  uint64_t v = ip.to<uint64_t>();
+  uint32_t s = static_cast<uint32_t>((v >> 2) ^ (v >> 7) ^ (v >> 13));
+  return s & SIG_MASK;
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                                    champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  std::size_t base = idx(set, 0);
+
+  // Find current max RRPV position
+  auto begin_it = rrpv.begin() + static_cast<long>(base);
+  auto end_it = begin_it + NUM_WAY;
+
+  auto max_it = std::max_element(begin_it, end_it);
+  uint8_t max_val = *max_it;
+  long victim_way = std::distance(begin_it, max_it);
+
+  if (max_val < MAX_RRPV) {
+    uint8_t diff = MAX_RRPV - max_val;
+    std::transform(begin_it, end_it, begin_it, [diff](uint8_t x) { return static_cast<uint8_t>(x + diff); });
+  }
+
+  // Train SHCT using the hardware-maintained "reused" bit of the chosen victim
+  uint8_t s = sig[base + static_cast<std::size_t>(victim_way)];
+  if (current_set[victim_way].reused) {
+    if (shct[s] < 3) {
+      ++shct[s];
+    }
+  } else {
+    if (shct[s] > 0) {
+      --shct[s];
+    }
+  }
+
+  return victim_way;
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)ip;
+  (void)victim_addr;
+  (void)type;
+
+  if (hit != 0 && way >= 0 && way < NUM_WAY) {
+    rrpv[idx(set, way)] = 0;
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)victim_addr;
+  (void)type;
+
+  uint32_t new_sig = compute_sig(ip);
+  std::size_t position = idx(set, way);
+
+  sig[position] = static_cast<uint8_t>(new_sig);
+
+  uint8_t counter = shct[new_sig];
+  uint8_t insertion_rrpv = static_cast<uint8_t>(MAX_RRPV - counter); // counter in [0,3] -> rrpv in [0,3]
+
+  rrpv[position] = insertion_rrpv;
+}
+```

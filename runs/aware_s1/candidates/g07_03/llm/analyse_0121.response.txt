@@ -1,0 +1,3 @@
+The global decay helped on bursty traces as intended—wrf (0.980→1.001) and omnetpp (0.967→0.992) improved, confirming periodic decay rescues sets that were wrongly gated. But it hurt roms_s (1.066→1.053), lbm (0.978→0.947), and especially mcf_s (1.217→1.157): periodic decay re-enables reprieve on sets that are genuinely wasteful (lbm/roms_s streaming) or over-dilutes mcf_s's finely-tuned distrust state, increasing back-invalidations/MPKI. Net fitness dropped (1.0350 vs 1.0419).
+
+Suggestion: replace the fixed global decay interval with a per-set adaptive decay rate tied to that set's hit-rate-on-reprieve history, so decay is slower for sets with consistently wasteful rescues (lbm, mcf_s) and faster for bursty ones (wrf, omnetpp).

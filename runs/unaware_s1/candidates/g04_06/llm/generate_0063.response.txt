@@ -1,0 +1,189 @@
+IDEA: Replace the parent's approximate, sampler-based SHiP training (which only observes ~1/32 of sets and infers reuse via fragile address matching) with exact, full-table training that uses the LLC's own ground-truth `reused` bit on every eviction: when a block is evicted, increment its PC-signature's SHCT counter if it was reused while resident, decrement otherwise. This removes sampling noise and the address-matching machinery entirely, and the freed storage lets us keep a richer per-block PC signature. The same `reused` bit is also used as a tie-break during victim selection among RRPV==max candidates (prefer evicting the non-reused one), so blocks that keep hitting in L1/L2-visible-as-LLC-reuse are protected an extra round instead of being evicted purely by RRPV order.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "PC signature per block", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT (signature confidence counters)", "entries": 32, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr uint8_t SHCT_MAX = 7;   // 3-bit saturating counter
+  static constexpr int SIG_BITS = 5;
+  static constexpr std::size_t SHCT_SIZE = 1u << SIG_BITS; // 32 entries
+
+  long NUM_SET;
+  long NUM_WAY;
+
+  // per-block state
+  std::vector<uint8_t> rrpv_values;   // 2 bits used, size NUM_SET*NUM_WAY
+  std::vector<uint8_t> sig_values;    // 5 bits used, size NUM_SET*NUM_WAY
+
+  // signature history counter table (global, single core)
+  std::array<uint8_t, SHCT_SIZE> SHCT{};
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  uint8_t& get_rrpv(long set, long way);
+  uint8_t& get_sig(long set, long way);
+
+  static uint32_t compute_sig(champsim::address ip);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                    champsim::address full_addr, access_type type);
+
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                 champsim::address victim_addr, access_type type, uint8_t hit);
+
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                               champsim::address victim_addr, access_type type);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      sig_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0)
+{
+  SHCT.fill(SHCT_MAX / 2); // neutral starting confidence
+}
+
+uint8_t& CANDIDATE_POLICY::get_rrpv(long set, long way)
+{
+  return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way));
+}
+
+uint8_t& CANDIDATE_POLICY::get_sig(long set, long way)
+{
+  return sig_values.at(static_cast<std::size_t>(set * NUM_WAY + way));
+}
+
+uint32_t CANDIDATE_POLICY::compute_sig(champsim::address ip)
+{
+  uint64_t v = ip.to<uint64_t>();
+  uint32_t h = static_cast<uint32_t>((v >> 2) ^ (v >> 7) ^ (v >> 13) ^ (v >> 19));
+  return h & ((1u << SIG_BITS) - 1u);
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                                    champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);
+  auto end = std::next(begin, NUM_WAY);
+
+  auto max_it = std::max_element(begin, end);
+  int rrpv_update = maxRRPV - static_cast<int>(*max_it);
+  if (rrpv_update != 0) {
+    for (auto it = begin; it != end; ++it)
+      *it = static_cast<uint8_t>(*it + rrpv_update);
+  }
+
+  // Among ways at maxRRPV, prefer evicting a non-reused one; else take the first max-RRPV one.
+  long chosen = -1;
+  long fallback = -1;
+  for (long w = 0; w < NUM_WAY; ++w) {
+    if (static_cast<int>(*std::next(begin, w)) == maxRRPV) {
+      if (fallback < 0)
+        fallback = w;
+      if (!current_set[w].reused) {
+        chosen = w;
+        break;
+      }
+    }
+  }
+  if (chosen < 0)
+    chosen = fallback;
+
+  assert(chosen >= 0 && chosen < NUM_WAY);
+
+  // Train SHCT using ground-truth reuse of the outgoing block before it is overwritten.
+  uint8_t sig = get_sig(set, chosen);
+  bool was_reused = current_set[chosen].reused;
+  if (was_reused) {
+    if (SHCT[sig] < SHCT_MAX)
+      SHCT[sig] = static_cast<uint8_t>(SHCT[sig] + 1);
+  } else {
+    if (SHCT[sig] > 0)
+      SHCT[sig] = static_cast<uint8_t>(SHCT[sig] - 1);
+  }
+
+  return chosen;
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)ip;
+  (void)victim_addr;
+  (void)type;
+
+  if (hit)
+    get_rrpv(set, way) = 0;
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)victim_addr;
+
+  // Writebacks carry no useful PC information; insert at a fixed mid distance.
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    get_sig(set, way) = 0;
+    return;
+  }
+
+  uint32_t sig = compute_sig(ip);
+  get_sig(set, way) = static_cast<uint8_t>(sig);
+
+  uint8_t conf = SHCT[sig];
+  if (conf == 0) {
+    // Strongly predicted dead: insert far so it is evicted quickly if unused.
+    get_rrpv(set, way) = maxRRPV;
+  } else if (conf >= SHCT_MAX - 1) {
+    // Strongly predicted reused: insert hot.
+    get_rrpv(set, way) = 0;
+  } else {
+    // Neutral default, like SRRIP.
+    get_rrpv(set, way) = maxRRPV - 1;
+  }
+}
+```

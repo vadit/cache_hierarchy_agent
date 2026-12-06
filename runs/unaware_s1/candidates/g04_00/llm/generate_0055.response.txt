@@ -1,0 +1,261 @@
+IDEA: Replace the parent's harmful global-PSEL set-dueling (which mis-generalizes across sets) with a fully local, always-on mechanism: upgrade the free binary `reused` bit into a per-block 2-bit saturating reuse counter (incremented on each hit, capped at 3, reset on fill). Victim selection among RRPV==max ties now picks the block with the *lowest* reuse count rather than just non-reused-vs-reused, so when several candidates have all been reused at least once (common in cactusADM/roms_s-like regular-reuse phases), we still protect the more-frequently-reused one instead of falling back arbitrarily to scan order. This keeps the proven SHIP-lite SRRIP core intact, removes the slow/mis-converging dueling entirely, and only refines decisions in the genuinely ambiguous "multiple reused ties" case.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Reuse counter per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT table", "entries": 16384, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Sampler valid bit", "entries": 1024, "bits_per_entry": 1, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Sampler used bit", "entries": 1024, "bits_per_entry": 1, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Sampler tag", "entries": 1024, "bits_per_entry": 16, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Sampler signature", "entries": 1024, "bits_per_entry": 14, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Sampler lru", "entries": 1024, "bits_per_entry": 4, "reads_per_access": 1, "writes_per_access": 1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "access_type.h"
+#include "address.h"
+#include "cache.h"
+#include "modules.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+public:
+  static constexpr int MAX_RRPV = 3;
+  static constexpr int SHCT_BITS = 3;
+  static constexpr int SHCT_MAX = (1 << SHCT_BITS) - 1; // 7
+  static constexpr std::size_t SHCT_SIZE = 16384;        // == 2^SAMPLER_SIG_BITS
+
+  static constexpr int SAMPLE_SET_STRIDE = 32; // every 32nd set is sampled for SHIP training
+  static constexpr int SAMPLER_TAG_BITS = 16;
+  static constexpr uint64_t SAMPLER_TAG_MASK = (1ULL << SAMPLER_TAG_BITS) - 1;
+  static constexpr int SAMPLER_SIG_BITS = 14;
+  static constexpr uint64_t SAMPLER_SIG_MASK = (1ULL << SAMPLER_SIG_BITS) - 1;
+
+  static constexpr uint8_t REUSE_MAX = 3; // 2-bit saturating reuse counter
+
+  struct CANDIDATE_POLICY_SamplerEntry {
+    bool valid = false;
+    bool used = false;
+    uint16_t tag = 0;
+    uint16_t sig = 0;
+    uint8_t lru = 0; // 0 = MRU, NUM_WAY-1 = LRU (within sampled set)
+  };
+
+  long NUM_SET;
+  long NUM_WAY;
+
+  std::vector<uint8_t> rrpv;              // per-block RRPV, NUM_SET*NUM_WAY
+  std::vector<uint8_t> reuse_cnt;         // per-block saturating reuse counter, NUM_SET*NUM_WAY
+  std::array<uint8_t, SHCT_SIZE> shct{};  // PC-signature-indexed dead-block confidence counter
+
+  long num_sampled_sets;
+  std::vector<CANDIDATE_POLICY_SamplerEntry> sampler; // num_sampled_sets * NUM_WAY
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                    champsim::address full_addr, access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                 champsim::address victim_addr, access_type type, uint8_t hit);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                               champsim::address victim_addr, access_type type);
+
+private:
+  bool is_sampled_set(long set) const { return (set % SAMPLE_SET_STRIDE) == 0; }
+  long sampled_set_index(long set) const { return set / SAMPLE_SET_STRIDE; }
+  static uint16_t make_sig(champsim::address ip);
+  static uint16_t make_tag(champsim::address addr);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <iterator>
+
+uint16_t CANDIDATE_POLICY::make_sig(champsim::address ip)
+{
+  uint64_t v = ip.to<uint64_t>();
+  v ^= (v >> 13);
+  v ^= (v >> 7);
+  return static_cast<uint16_t>(v & SAMPLER_SIG_MASK);
+}
+
+uint16_t CANDIDATE_POLICY::make_tag(champsim::address addr)
+{
+  uint64_t v = addr.to<uint64_t>();
+  return static_cast<uint16_t>(v & SAMPLER_TAG_MASK);
+}
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(MAX_RRPV)),
+      reuse_cnt(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(0)),
+      num_sampled_sets((NUM_SET + SAMPLE_SET_STRIDE - 1) / SAMPLE_SET_STRIDE),
+      sampler(static_cast<std::size_t>(num_sampled_sets * NUM_WAY))
+{
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                                    champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+  (void)current_set;
+
+  auto base = static_cast<std::size_t>(set * NUM_WAY);
+
+  // find current max RRPV in the set
+  int max_rrpv = 0;
+  for (long way = 0; way < NUM_WAY; ++way)
+    max_rrpv = std::max(max_rrpv, static_cast<int>(rrpv[base + static_cast<std::size_t>(way)]));
+
+  // age everyone so that the max reaches MAX_RRPV (standard SRRIP promotion)
+  if (max_rrpv < MAX_RRPV) {
+    int delta = MAX_RRPV - max_rrpv;
+    for (long way = 0; way < NUM_WAY; ++way)
+      rrpv[base + static_cast<std::size_t>(way)] =
+          static_cast<uint8_t>(rrpv[base + static_cast<std::size_t>(way)] + delta);
+  }
+
+  // Among blocks tied at MAX_RRPV, evict the one with the smallest graded
+  // reuse count (a 2-bit saturating counter incremented on every LLC hit).
+  // This generalizes the binary "has this block ever been hit" signal into
+  // a graded one: when several candidates have all seen at least one hit
+  // (common in regular-reuse phases such as cactusADM/roms_s), we still
+  // preferentially keep the more heavily reused block alive instead of
+  // falling back to arbitrary scan order. This mechanism is always active
+  // (no set-dueling), since prior experiments showed global PSEL dueling
+  // on this tie-break converges too slowly and mis-generalizes across sets.
+  long chosen = -1;
+  int best_reuse = REUSE_MAX + 1;
+  for (long way = 0; way < NUM_WAY; ++way) {
+    auto idx = base + static_cast<std::size_t>(way);
+    if (rrpv[idx] == MAX_RRPV) {
+      int r = reuse_cnt[idx];
+      if (r < best_reuse) {
+        best_reuse = r;
+        chosen = way;
+        if (best_reuse == 0)
+          break; // can't do better than a never-reused block
+      }
+    }
+  }
+  if (chosen < 0)
+    chosen = 0;
+
+  return chosen;
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)victim_addr;
+
+  if (type == access_type::WRITE) {
+    // writeback from L2: no useful PC, skip signature training
+    if (hit) {
+      auto idx = static_cast<std::size_t>(set * NUM_WAY + way);
+      rrpv[idx] = 0;
+      if (reuse_cnt[idx] < REUSE_MAX)
+        ++reuse_cnt[idx];
+    }
+    return;
+  }
+
+  if (is_sampled_set(set)) {
+    long s_idx = sampled_set_index(set);
+    auto s_begin = std::next(sampler.begin(), s_idx * NUM_WAY);
+    auto s_end = std::next(s_begin, NUM_WAY);
+
+    uint16_t tag = make_tag(full_addr);
+
+    auto match = std::find_if(s_begin, s_end, [&](const CANDIDATE_POLICY_SamplerEntry& e) { return e.valid && e.tag == tag; });
+
+    if (match != s_end) {
+      // confirmed reuse of a tracked block: lower its dead-prediction confidence
+      if (shct[match->sig] > 0)
+        --shct[match->sig];
+      match->used = true;
+
+      uint8_t old_lru = match->lru;
+      for (auto it = s_begin; it != s_end; ++it)
+        if (it->lru < old_lru)
+          ++it->lru;
+      match->lru = 0;
+    } else {
+      // sampler miss: evict the sampler-LRU entry and train on it
+      auto victim = std::max_element(s_begin, s_end, [](const auto& a, const auto& b) { return a.lru < b.lru; });
+
+      if (victim->valid && !victim->used) {
+        if (shct[victim->sig] < SHCT_MAX)
+          ++shct[victim->sig];
+      }
+
+      uint8_t old_lru = victim->lru;
+      for (auto it = s_begin; it != s_end; ++it)
+        if (it != victim && it->lru < old_lru)
+          ++it->lru;
+
+      victim->valid = true;
+      victim->used = false;
+      victim->tag = tag;
+      victim->sig = make_sig(ip);
+      victim->lru = 0;
+    }
+  }
+
+  if (hit) {
+    auto idx = static_cast<std::size_t>(set * NUM_WAY + way);
+    rrpv[idx] = 0;
+    if (reuse_cnt[idx] < REUSE_MAX)
+      ++reuse_cnt[idx];
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)victim_addr;
+
+  auto idx = static_cast<std::size_t>(set * NUM_WAY + way);
+  reuse_cnt[idx] = 0;
+
+  if (type == access_type::WRITE) {
+    rrpv[idx] = static_cast<uint8_t>(MAX_RRPV - 1);
+    return;
+  }
+
+  // Binary SHIP insertion: default to MAX_RRPV-1, demote confidently-dead
+  // signatures to MAX_RRPV so they are evicted first.
+  uint16_t sig = make_sig(ip);
+  uint8_t confidence = shct[sig];
+
+  rrpv[idx] = static_cast<uint8_t>(MAX_RRPV - 1);
+  if (confidence >= SHCT_MAX)
+    rrpv[idx] = static_cast<uint8_t>(MAX_RRPV);
+}
+```

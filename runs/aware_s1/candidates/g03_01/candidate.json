@@ -1,16 +1,16 @@
 {
  "id": "g03_01",
  "generation": 3,
- "status": "sim_failed",
+ "status": "evaluated",
  "operator": "mutate",
  "parents": [
-  "seed_ship"
+  "g01_02"
  ],
- "repairs": 1,
- "response_text": "IDEA: This is a SRRIP replacement policy with a cross-level-aware victim selection tweak: when searching for an eviction candidate at the maximum RRPV, the policy queries the L2/L1 residency of only the already-maximal-RRPV blocks and prefers to evict one that is *not* currently resident in any upper level cache (since evicting it causes no extra upper-level work), falling back to the first max-RRPV block if all candidates are upper-resident. Demand fills are inserted at RRPV=2, prefetch fills at RRPV=3, and any hit resets RRPV=0, giving SRRIP's good scan resistance while reducing unnecessary evictions of blocks that are still being actively used above the LLC.\n\nL2_POLICY: srrip\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <vector>\n#include <cstdint>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"hierarchy_view.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\n  const long NUM_SET;\n  const long NUM_WAY;\n\n  std::vector<std::vector<uint8_t>> rrpv; // 2-bit RRPV per block, stored as uint8_t\n\n  champsim::hierarchy_view view;\n\n  static constexpr uint8_t MAX_RRPV = 3;\n\npublic:\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,\n                   champsim::address ip, champsim::address full_addr, access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                champsim::address victim_addr, access_type type, uint8_t hit);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                              champsim::address victim_addr, access_type type);\n  void replacement_final_stats();\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      rrpv(static_cast<size_t>(NUM_SET), std::vector<uint8_t>(static_cast<size_t>(NUM_WAY), MAX_RRPV)),\n      view(cache)\n{\n}\n\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,\n                                    champsim::address ip, champsim::address full_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)instr_id;\n  (void)ip;\n  (void)full_addr;\n  (void)type;\n\n  while (true) {\n    long fallback = -1;\n\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (rrpv[set][w] == MAX_RRPV) {\n        if (fallback == -1) {\n          fallback = w;\n        }\n        if (!view.upper_resident(current_set[w].address)) {\n          return w;\n        }\n      }\n    }\n\n    if (fallback != -1) {\n      return fallback;\n    }\n\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (rrpv[set][w] < MAX_RRPV) {\n        rrpv[set][w]++;\n      }\n    }\n  }\n}\n\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                 champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  (void)triggering_cpu;\n  (void)full_addr;\n  (void)ip;\n  (void)victim_addr;\n  (void)type;\n\n  if (hit && way >= 0 && way < NUM_WAY) {\n    rrpv[set][way] = 0;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                               champsim::address victim_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)full_addr;\n  (void)ip;\n  (void)victim_addr;\n\n  if (type == access_type::PREFETCH) {\n    rrpv[set][way] = MAX_RRPV;\n  } else {\n    rrpv[set][way] = static_cast<uint8_t>(MAX_RRPV - 1);\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_final_stats() {}\n```",
- "idea": "This is a SRRIP replacement policy with a cross-level-aware victim selection tweak: when searching for an eviction candidate at the maximum RRPV, the policy queries the L2/L1 residency of only the already-maximal-RRPV blocks and prefers to evict one that is *not* currently resident in any upper level cache (since evicting it causes no extra upper-level work), falling back to the first max-RRPV block if all candidates are upper-resident. Demand fills are inserted at RRPV=2, prefetch fills at RRPV=3, and any hit resets RRPV=0, giving SRRIP's good scan resistance while reducing unnecessary evictions of blocks that are still being actively used above the LLC.",
- "l2_policy": "srrip",
- "storage_bits": 65536,
+ "repairs": 0,
+ "response_text": "IDEA: The parent's upstream \"reprieve\" check is both too permissive (it rescues blocks the SHiP predictor already flags dead-on-arrival) and too repeatable (a line can be rescued every single eviction sweep forever if the L2 keeps touching it, which hurts streaming/strided traces like roms_s). I add a single extra per-block bit, \"reprieve_eligible\", set at fill time to (NOT SHiP-dead-predicted) so hopeless lines are never rescued, and cleared the first time a reprieve is actually granted so each fill gets at most one upstream-protected reprieve before being forced out on its next sweep, fixing both false-positive rescues and infinite protection loops.\n\nL2_POLICY: lru\n\nSTORAGE:\n```json\n[\n  {\"name\": \"RRPV per block\", \"entries\": 32768, \"bits_per_entry\": 2, \"reads_per_access\": 1, \"writes_per_access\": 1},\n  {\"name\": \"SHCT counter table\", \"entries\": 16384, \"bits_per_entry\": 3, \"reads_per_access\": 1, \"writes_per_access\": 0.3},\n  {\"name\": \"Sampler valid bit\", \"entries\": 1024, \"bits_per_entry\": 1, \"reads_per_access\": 0.1, \"writes_per_access\": 0.1},\n  {\"name\": \"Sampler used bit\", \"entries\": 1024, \"bits_per_entry\": 1, \"reads_per_access\": 0.1, \"writes_per_access\": 0.1},\n  {\"name\": \"Sampler address tag\", \"entries\": 1024, \"bits_per_entry\": 45, \"reads_per_access\": 0.1, \"writes_per_access\": 0.1},\n  {\"name\": \"Sampler ip tag\", \"entries\": 1024, \"bits_per_entry\": 40, \"reads_per_access\": 0.1, \"writes_per_access\": 0.1},\n  {\"name\": \"Sampler last_used counter\", \"entries\": 1024, \"bits_per_entry\": 3, \"reads_per_access\": 0.1, \"writes_per_access\": 0.1},\n  {\"name\": \"Reprieve eligibility bit per block\", \"entries\": 32768, \"bits_per_entry\": 1, \"reads_per_access\": 0.1, \"writes_per_access\": 0.15}\n]\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.h\n#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n#include \"hierarchy_view.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n  uint8_t& get_eligible(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n\n  // read-only view into upper-level (L2/L1) residency/reuse state\n  champsim::hierarchy_view view;\n\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  // Per-block one-time \"eligible for upstream reprieve\" flag. Set at fill time\n  // from the SHiP prediction (only non dead-predicted blocks are eligible), and\n  // cleared the first time the reprieve mechanism actually uses it so a given\n  // fill can be protected from inclusion back-invalidation at most once.\n  std::vector<uint8_t> reprieve_eligible;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n```\n\n```cpp\n// FILE: CANDIDATE_POLICY.cc\n#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), view(cache),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      reprieve_eligible(static_cast<std::size_t>(NUM_SET * NUM_WAY), 1),\n      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nuint8_t& CANDIDATE_POLICY::get_eligible(long set, long way) { return reprieve_eligible.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  // look for the maxRRPV line\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto end = std::next(begin, NUM_WAY);\n\n  auto victim = std::max_element(begin, end);\n  if (auto rrpv_update = maxRRPV - *victim; rrpv_update != 0)\n    for (auto it = begin; it != end; ++it)\n      *it += rrpv_update;\n\n  assert(begin <= victim);\n  assert(victim < end);\n  long victim_way = std::distance(begin, victim);\n\n  // Cross-level protection: an LLC-dead-looking block may still be hammered by the\n  // L2/L1, which never shows up as an LLC hit. Evicting it causes a back-invalidation\n  // that costs an upper-level miss on the very next access. We only grant this\n  // reprieve if (a) the block was not already predicted dead-on-arrival by SHiP at\n  // fill time, and (b) it has not already consumed its one-time reprieve, which\n  // prevents indefinitely protecting a streaming/strided line that the L2 keeps\n  // touching but never truly reuses (e.g. roms_s) while still rescuing genuinely\n  // hot upstream lines (mcf_s, omnetpp).\n  const auto& cand = current_set[victim_way];\n  bool eligible = get_eligible(set, victim_way) != 0;\n  if (cand.valid && eligible && view.upper_resident(cand.address) && view.upper_rereferenced(cand.address)) {\n    get_eligible(set, victim_way) = 0; // consume the one-time reprieve\n    *victim = maxRRPV - 1;\n    auto victim2 = std::max_element(begin, end);\n    if (*victim2 == maxRRPV)\n      victim_way = std::distance(begin, victim2);\n    // otherwise no other candidate is at maxRRPV; fall back to the demoted original\n  }\n\n  return victim_way;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    get_eligible(set, way) = 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n  bool dead_predicted = SHCT[triggering_cpu][SHCT_idx].is_max();\n\n  get_rrpv(set, way) = dead_predicted ? maxRRPV : maxRRPV - 1;\n  // Only lines that SHiP believes may still be reused are eligible for a future\n  // one-time upstream reprieve; lines confidently predicted dead-on-arrival are\n  // never rescued even if the L2 happens to touch them again.\n  get_eligible(set, way) = dead_predicted ? 0 : 1;\n}\n```",
+ "idea": "The parent's upstream \"reprieve\" check is both too permissive (it rescues blocks the SHiP predictor already flags dead-on-arrival) and too repeatable (a line can be rescued every single eviction sweep forever if the L2 keeps touching it, which hurts streaming/strided traces like roms_s). I add a single extra per-block bit, \"reprieve_eligible\", set at fill time to (NOT SHiP-dead-predicted) so hopeless lines are never rescued, and cleared the first time a reprieve is actually granted so each fill gets at most one upstream-protected reprieve before being forced out on its next sweep, fixing both false-positive rescues and infinite protection loops.",
+ "l2_policy": "lru",
+ "storage_bits": 239616,
  "storage_table": [
   {
    "name": "RRPV per block",
@@ -19,28 +19,141 @@
    "bits": 65536,
    "reads_per_access": 1.0,
    "writes_per_access": 1.0
+  },
+  {
+   "name": "SHCT counter table",
+   "entries": 16384,
+   "bits_per_entry": 3,
+   "bits": 49152,
+   "reads_per_access": 1.0,
+   "writes_per_access": 0.3
+  },
+  {
+   "name": "Sampler valid bit",
+   "entries": 1024,
+   "bits_per_entry": 1,
+   "bits": 1024,
+   "reads_per_access": 0.1,
+   "writes_per_access": 0.1
+  },
+  {
+   "name": "Sampler used bit",
+   "entries": 1024,
+   "bits_per_entry": 1,
+   "bits": 1024,
+   "reads_per_access": 0.1,
+   "writes_per_access": 0.1
+  },
+  {
+   "name": "Sampler address tag",
+   "entries": 1024,
+   "bits_per_entry": 45,
+   "bits": 46080,
+   "reads_per_access": 0.1,
+   "writes_per_access": 0.1
+  },
+  {
+   "name": "Sampler ip tag",
+   "entries": 1024,
+   "bits_per_entry": 40,
+   "bits": 40960,
+   "reads_per_access": 0.1,
+   "writes_per_access": 0.1
+  },
+  {
+   "name": "Sampler last_used counter",
+   "entries": 1024,
+   "bits_per_entry": 3,
+   "bits": 3072,
+   "reads_per_access": 0.1,
+   "writes_per_access": 0.1
+  },
+  {
+   "name": "Reprieve eligibility bit per block",
+   "entries": 32768,
+   "bits_per_entry": 1,
+   "bits": 32768,
+   "reads_per_access": 0.1,
+   "writes_per_access": 0.15
   }
  ],
- "header": "#ifndef CANDIDATE_POLICY_H\n#define CANDIDATE_POLICY_H\n\n#include <vector>\n#include <cstdint>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"hierarchy_view.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\n  const long NUM_SET;\n  const long NUM_WAY;\n\n  std::vector<std::vector<uint8_t>> rrpv; // 2-bit RRPV per block, stored as uint8_t\n\n  champsim::hierarchy_view view;\n\n  static constexpr uint8_t MAX_RRPV = 3;\n\npublic:\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,\n                   champsim::address ip, champsim::address full_addr, access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                champsim::address victim_addr, access_type type, uint8_t hit);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                              champsim::address victim_addr, access_type type);\n  void replacement_final_stats();\n};\n\n#endif\n",
- "source": "#include \"CANDIDATE_POLICY.h\"\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),\n      rrpv(static_cast<size_t>(NUM_SET), std::vector<uint8_t>(static_cast<size_t>(NUM_WAY), MAX_RRPV)),\n      view(cache)\n{\n}\n\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,\n                                    champsim::address ip, champsim::address full_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)instr_id;\n  (void)ip;\n  (void)full_addr;\n  (void)type;\n\n  while (true) {\n    long fallback = -1;\n\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (rrpv[set][w] == MAX_RRPV) {\n        if (fallback == -1) {\n          fallback = w;\n        }\n        if (!view.upper_resident(current_set[w].address)) {\n          return w;\n        }\n      }\n    }\n\n    if (fallback != -1) {\n      return fallback;\n    }\n\n    for (long w = 0; w < NUM_WAY; ++w) {\n      if (rrpv[set][w] < MAX_RRPV) {\n        rrpv[set][w]++;\n      }\n    }\n  }\n}\n\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                                 champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  (void)triggering_cpu;\n  (void)full_addr;\n  (void)ip;\n  (void)victim_addr;\n  (void)type;\n\n  if (hit && way >= 0 && way < NUM_WAY) {\n    rrpv[set][way] = 0;\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                               champsim::address victim_addr, access_type type)\n{\n  (void)triggering_cpu;\n  (void)full_addr;\n  (void)ip;\n  (void)victim_addr;\n\n  if (type == access_type::PREFETCH) {\n    rrpv[set][way] = MAX_RRPV;\n  } else {\n    rrpv[set][way] = static_cast<uint8_t>(MAX_RRPV - 1);\n  }\n}\n\nvoid CANDIDATE_POLICY::replacement_final_stats() {}\n",
- "failure": "no result for 8 trace(s); /scratch/user/aditav0630/cache_hierarchy_agent/runs/aware_s1/candidates/g03_01/bin/cand_aware_s1_g03_01: /sw/eb/sw/GCCcore/13.3.0/lib64/libstdc++.so.6: version `CXXABI_1.3.15' not found (required by /scratch/user/aditav0630/cache_hierarchy_agent/runs/aware_s1/candidates/g03_01/bin/cand_aware_s1_g03_01)",
+ "header": "#ifndef REPLACEMENT_SHIP_H\n#define REPLACEMENT_SHIP_H\n\n#include <array>\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n#include \"msl/bits.h\"\n#include \"msl/stat_methods.h\"\n#include \"hierarchy_view.h\"\n\nstruct CANDIDATE_POLICY : public champsim::modules::replacement {\nprivate:\n  int& get_rrpv(long set, long way);\n  uint8_t& get_eligible(long set, long way);\n\npublic:\n  static constexpr int maxRRPV = 3;\n  static constexpr std::size_t SHCT_SIZE = 16384;\n  static constexpr unsigned SHCT_PRIME = 16381;\n  static constexpr unsigned SHCT_MAX = 7;\n\n  // sampler structure\n  class SAMPLER_class\n  {\n  public:\n    bool valid = false;\n    bool used = false;\n    champsim::address address{};\n    champsim::address ip{};\n    uint64_t last_used = 0;\n  };\n\n  long NUM_SET, NUM_WAY;\n\n  // read-only view into upper-level (L2/L1) residency/reuse state\n  champsim::hierarchy_view view;\n\n  uint64_t access_count = 0;\n\n  // sampler\n  std::vector<SAMPLER_class> sampler;\n  std::vector<int> rrpv_values;\n  // Per-block one-time \"eligible for upstream reprieve\" flag. Set at fill time\n  // from the SHiP prediction (only non dead-predicted blocks are eligible), and\n  // cleared the first time the reprieve mechanism actually uses it so a given\n  // fill can be protected from inclusion back-invalidation at most once.\n  std::vector<uint8_t> reprieve_eligible;\n  champsim::msl::categorizer<long> set_categorizer;\n  champsim::data::bits sampler_tag_bits;\n\n  // prediction table structure\n  std::vector<std::array<champsim::msl::fwcounter<champsim::msl::lg2(SHCT_MAX + 1)>, SHCT_SIZE>> SHCT;\n\n  explicit CANDIDATE_POLICY(CACHE* cache);\n\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n\n  // use this function to print out your own stats at the end of simulation\n  // void replacement_final_stats() {}\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n#include <random>\n\n#include \"champsim.h\"\n\n// initialize replacement state\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)\n    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), view(cache),\n      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(NUM_WAY)),\n      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),\n      reprieve_eligible(static_cast<std::size_t>(NUM_SET * NUM_WAY), 1),\n      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),\n      sampler_tag_bits(cache->OFFSET_BITS)\n{\n  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });\n}\n\nint& CANDIDATE_POLICY::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\nuint8_t& CANDIDATE_POLICY::get_eligible(long set, long way) { return reprieve_eligible.at(static_cast<std::size_t>(set * NUM_WAY + way)); }\n\n// find replacement victim\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                       champsim::address full_addr, access_type type)\n{\n  // look for the maxRRPV line\n  auto begin = std::next(std::begin(rrpv_values), set * NUM_WAY);\n  auto end = std::next(begin, NUM_WAY);\n\n  auto victim = std::max_element(begin, end);\n  if (auto rrpv_update = maxRRPV - *victim; rrpv_update != 0)\n    for (auto it = begin; it != end; ++it)\n      *it += rrpv_update;\n\n  assert(begin <= victim);\n  assert(victim < end);\n  long victim_way = std::distance(begin, victim);\n\n  // Cross-level protection: an LLC-dead-looking block may still be hammered by the\n  // L2/L1, which never shows up as an LLC hit. Evicting it causes a back-invalidation\n  // that costs an upper-level miss on the very next access. We only grant this\n  // reprieve if (a) the block was not already predicted dead-on-arrival by SHiP at\n  // fill time, and (b) it has not already consumed its one-time reprieve, which\n  // prevents indefinitely protecting a streaming/strided line that the L2 keeps\n  // touching but never truly reuses (e.g. roms_s) while still rescuing genuinely\n  // hot upstream lines (mcf_s, omnetpp).\n  const auto& cand = current_set[victim_way];\n  bool eligible = get_eligible(set, victim_way) != 0;\n  if (cand.valid && eligible && view.upper_resident(cand.address) && view.upper_rereferenced(cand.address)) {\n    get_eligible(set, victim_way) = 0; // consume the one-time reprieve\n    *victim = maxRRPV - 1;\n    auto victim2 = std::max_element(begin, end);\n    if (*victim2 == maxRRPV)\n      victim_way = std::distance(begin, victim2);\n    // otherwise no other candidate is at maxRRPV; fall back to the demoted original\n  }\n\n  return victim_way;\n}\n\n// called on every cache hit and cache fill\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                    champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  using namespace champsim::data::data_literals;\n\n  // update sampler\n  if (set_categorizer.get_sample_category(set) == 0) {\n    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);\n    auto s_set_begin = std::next(std::begin(sampler), s_idx * NUM_WAY + champsim::msl::get_num_samples(NUM_SET) * NUM_WAY * triggering_cpu);\n    auto s_set_end = std::next(s_set_begin, NUM_WAY);\n\n    // check hit\n    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {\n      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);\n    });\n    if (match != s_set_end) {\n      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n      SHCT[triggering_cpu][SHCT_idx] -= 1;\n\n      match->used = true;\n    } else {\n      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });\n\n      if (!match->used) {\n        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n        SHCT[triggering_cpu][SHCT_idx] += 1;\n      }\n\n      match->valid = true;\n      match->address = full_addr;\n      match->ip = ip;\n      match->used = false;\n    }\n\n    // update LRU state\n    match->last_used = access_count++;\n  }\n\n  if (hit)\n    get_rrpv(set, way) = 0;\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                  access_type type)\n{\n  // handle writeback access\n  if (access_type{type} == access_type::WRITE) {\n    get_rrpv(set, way) = maxRRPV - 1;\n    get_eligible(set, way) = 1;\n    return;\n  }\n\n  using namespace champsim::data::data_literals;\n  // SHIP prediction\n  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;\n  bool dead_predicted = SHCT[triggering_cpu][SHCT_idx].is_max();\n\n  get_rrpv(set, way) = dead_predicted ? maxRRPV : maxRRPV - 1;\n  // Only lines that SHiP believes may still be reused are eligible for a future\n  // one-time upstream reprieve; lines confidently predicted dead-on-arrival are\n  // never rescued even if the L2 happens to touch them again.\n  get_eligible(set, way) = dead_predicted ? 0 : 1;\n}\n",
+ "failure": "",
  "binary": "/scratch/user/aditav0630/cache_hierarchy_agent/runs/aware_s1/candidates/g03_01/bin/cand_aware_s1_g03_01",
  "build_errors": "",
  "score": {
-  "fitness": null,
-  "complete": false,
-  "missing": [
-   "435.gromacs-228B",
-   "654.roms_s-1613B",
-   "436.cactusADM-1804B",
-   "481.wrf-1281B",
-   "471.omnetpp-188B",
-   "433.milc-337B",
-   "470.lbm-1274B",
-   "605.mcf_s-1644B"
-  ],
-  "worst_trace": null,
-  "worst_speedup": null,
-  "per_trace": {}
- }
+  "fitness": 1.0255034173438307,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "481.wrf-1281B",
+  "worst_speedup": 0.9928725794265011,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.023423810487205,
+    "ipc": 2.0915237174708716,
+    "llc_demand_mpki": 0.9749499902505001,
+    "l2_demand_mpki": 1.9682599803174001,
+    "llc_back_inval_pki": 0.11524999884750001,
+    "llc_hier_queries_pki": 0.7837099921629
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0841749217611596,
+    "ipc": 0.9794301643961778,
+    "llc_demand_mpki": 2.31801,
+    "l2_demand_mpki": 2.81127,
+    "llc_back_inval_pki": 2.56529,
+    "llc_hier_queries_pki": 0.57603
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.0685239117721963,
+    "ipc": 0.9740813232232136,
+    "llc_demand_mpki": 4.4644199107116025,
+    "l2_demand_mpki": 5.254329894913402,
+    "llc_back_inval_pki": 4.286019914279602,
+    "llc_hier_queries_pki": 1.3398599732028007
+   },
+   "481.wrf-1281B": {
+    "speedup": 0.9928725794265011,
+    "ipc": 0.7648004976220326,
+    "llc_demand_mpki": 7.43394,
+    "l2_demand_mpki": 7.56398,
+    "llc_back_inval_pki": 6.57666,
+    "llc_hier_queries_pki": 3.26849
+   },
+   "471.omnetpp-188B": {
+    "speedup": 1.0087411571233018,
+    "ipc": 0.3221535332922214,
+    "llc_demand_mpki": 16.654849500354516,
+    "l2_demand_mpki": 21.40942935771712,
+    "llc_back_inval_pki": 10.55529968334101,
+    "llc_hier_queries_pki": 9.876309703710708
+   },
+   "433.milc-337B": {
+    "speedup": 1.0287760002700257,
+    "ipc": 0.5686189279404728,
+    "llc_demand_mpki": 18.08290927668363,
+    "l2_demand_mpki": 18.57826925686923,
+    "llc_back_inval_pki": 20.16896919324123,
+    "llc_hier_queries_pki": 3.4135798634568055
+   },
+   "470.lbm-1274B": {
+    "speedup": 0.9950171292073292,
+    "ipc": 0.6119267894475308,
+    "llc_demand_mpki": 28.467569430648613,
+    "l2_demand_mpki": 28.618869427622613,
+    "llc_back_inval_pki": 13.582609728347807,
+    "llc_hier_queries_pki": 24.03078951938421
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.006313124906427,
+    "ipc": 0.1561745141740977,
+    "llc_demand_mpki": 73.34982706600692,
+    "l2_demand_mpki": 83.84620664615173,
+    "llc_back_inval_pki": 33.32247866710085,
+    "llc_hier_queries_pki": 98.86992604520296
+   }
+  }
+ },
+ "insight": "The change was net-neutral to slightly negative (1.0255 vs 1.0260). It helped on roms_s (+1.3%), where the one-shot reprieve plus dead-on-arrival filtering correctly limited rescues on a streaming trace. It hurt on wrf, mcf, and omnetpp (and slightly on gromacs/cactusADM), likely because mcf/wrf still show high back-invalidation PKI (33.3/6.6) \u2014 the single-reprieve cap is too strict for their multi-pass reuse patterns, causing useful upstream-active lines to be evicted after only one rescue instead of continuing protection. Suggestion: make reprieve count adaptive (e.g., allow 2 reprieves for SHiP-predicted-reused lines) rather than a fixed one-shot bit."
 }

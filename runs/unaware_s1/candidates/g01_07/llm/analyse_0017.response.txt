@@ -1,0 +1,3 @@
+The change hurt overall (0.9252 vs 1.0236). It hurt almost everywhere, especially omnetpp, lbm, cactusADM, and wrf, which show high MPKI and very high back-invalidations PKI—indicating the lightweight SHiP-lite trained only on evicted victims' reused bits is noisy/sparse, causing poor insertion-depth decisions and excessive back-invalidations from mispredicted dead/live blocks. Only milc and roms held up (lower MPKI, less invalidation pressure). The simplification lost too much signal versus the full sampler-based SHiP.
+
+Suggestion: reintroduce a small, cheap sampler (e.g., a few dedicated sampler sets with partial LRU tracking) to decouple training noise from direct victim-only sampling, improving SHCT accuracy without the full indirection cost of Parent A.

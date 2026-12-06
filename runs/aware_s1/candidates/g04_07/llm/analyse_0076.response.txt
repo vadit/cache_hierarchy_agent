@@ -1,0 +1,3 @@
+The change was roughly neutral overall (fitness 1.0286 vs 1.0288). It helped slightly on lbm (0.989→0.991) and roms (1.069→1.070), consistent with the one-shot reprieve flag curbing wasted repeated reprieves on streaming/thrashing traces. It hurt mcf (1.015→1.011) and marginally wrf (1.002→1.001), likely because mcf's reuse pattern needs repeated reprieves across multiple accesses before reuse manifests, so capping to one lifetime reprieve prematurely evicts still-useful blocks, raising MPKI/back-invalidations there.
+
+Suggestion: allow the reprieve flag to reset not only on hits/fills but also after a short grace period (e.g., N evictions survived), giving mcf-like delayed-reuse blocks a second chance without fully reverting to unbounded reprieving.

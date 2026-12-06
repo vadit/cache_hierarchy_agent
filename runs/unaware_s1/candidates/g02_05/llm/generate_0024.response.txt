@@ -1,0 +1,158 @@
+IDEA: Replace the parent's LRU stack with an SRRIP-based RRPV scheme whose insertion value is predicted by a light-weight SHiP-style PC-signature table (5-bit signature, 32-entry 2-bit SHCT), and whose victim-selection explicitly prefers evicting blocks that have never been re-referenced in the LLC (the free `reused` bit) over ones that have, protecting blocks the inclusive L1/L2 keep hitting. This combines signature-driven dead-block prediction with reuse-aware tie-breaking, targeting both compulsory-miss-heavy streaming traces (mcf, lbm, milc) and reuse-heavy traces (omnetpp, cactusADM) that plain LRU under/over-protects.
+
+L2_POLICY: lru
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "Signature per block", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 0.1, "writes_per_access": 0.1},
+  {"name": "SHCT table", "entries": 32, "bits_per_entry": 2, "reads_per_access": 0.1, "writes_per_access": 0.1}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "cache.h"
+#include "modules.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+  long NUM_SET;
+  long NUM_WAY;
+
+  // Per-block RRPV (2 bits) and PC-signature (5 bits)
+  std::vector<uint8_t> rrpv;
+  std::vector<uint8_t> sig;
+
+  // Small PC-signature table: predicts reuse likelihood (2-bit saturating counters)
+  static constexpr int SIG_BITS = 5;
+  static constexpr int SIG_SIZE = 1 << SIG_BITS; // 32 entries
+  std::array<uint8_t, SIG_SIZE> shct;
+
+  static constexpr uint8_t MAX_RRPV = 3;
+
+  uint8_t compute_sig(champsim::address ip) const;
+
+public:
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                              access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                access_type type, uint8_t hit);
+  void replacement_final_stats();
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
+      rrpv(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), MAX_RRPV),
+      sig(static_cast<std::size_t>(cache->NUM_SET * cache->NUM_WAY), 0)
+{
+  shct.fill(1); // weakly "not reused" initial state
+}
+
+uint8_t CANDIDATE_POLICY::compute_sig(champsim::address ip) const
+{
+  uint64_t v = ip.to<uint64_t>();
+  uint64_t h = (v >> 2) ^ (v >> 7) ^ (v >> 13);
+  return static_cast<uint8_t>(h & (SIG_SIZE - 1));
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                                    champsim::address full_addr, access_type type)
+{
+  std::size_t base = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY);
+
+  // Age all blocks until at least one reaches MAX_RRPV
+  while (true) {
+    bool found = false;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (rrpv[base + static_cast<std::size_t>(w)] == MAX_RRPV) {
+        found = true;
+        break;
+      }
+    }
+    if (found)
+      break;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (rrpv[base + static_cast<std::size_t>(w)] < MAX_RRPV)
+        rrpv[base + static_cast<std::size_t>(w)]++;
+    }
+  }
+
+  // Among ways with MAX_RRPV, prefer one that has never been reused (free "reused" bit)
+  long victim_way = -1;
+  for (long w = 0; w < NUM_WAY; ++w) {
+    if (rrpv[base + static_cast<std::size_t>(w)] == MAX_RRPV && !current_set[w].reused) {
+      victim_way = w;
+      break;
+    }
+  }
+  if (victim_way < 0) {
+    // All max-RRPV candidates have been reused; just pick the first one
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (rrpv[base + static_cast<std::size_t>(w)] == MAX_RRPV) {
+        victim_way = w;
+        break;
+      }
+    }
+  }
+  assert(victim_way >= 0 && victim_way < NUM_WAY);
+
+  // Train the signature table using the outcome of the evicted block
+  std::size_t idx = base + static_cast<std::size_t>(victim_way);
+  uint8_t s = sig[idx];
+  if (current_set[victim_way].reused) {
+    if (shct[s] < 3)
+      shct[s]++;
+  } else {
+    if (shct[s] > 0)
+      shct[s]--;
+  }
+
+  return victim_way;
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  std::size_t idx = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
+
+  uint8_t s = compute_sig(ip);
+  sig[idx] = s;
+
+  uint8_t conf = shct[s]; // 0..3, higher = more likely reused
+  uint8_t ins_rrpv = static_cast<uint8_t>(MAX_RRPV - conf); // conf3->0 (long life), conf0->3 (fast evict)
+  rrpv[idx] = ins_rrpv;
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  if (hit && access_type{type} != access_type::WRITE) {
+    std::size_t idx = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
+    rrpv[idx] = 0; // promote on demand/prefetch hit
+  }
+}
+
+void CANDIDATE_POLICY::replacement_final_stats() {}
+```

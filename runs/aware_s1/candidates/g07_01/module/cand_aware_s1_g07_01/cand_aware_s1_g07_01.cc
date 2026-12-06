@@ -1,15 +1,31 @@
 #include "cand_aware_s1_g07_01.h"
-#include <algorithm>
 
+#include <algorithm>
+#include <array>
+#include <cassert>
+
+#include "champsim.h"
+
+// initialize replacement state
 cand_aware_s1_g07_01::cand_aware_s1_g07_01(CACHE* cache)
-    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY),
-      rrpv(static_cast<std::size_t>(cache->NUM_SET) * static_cast<std::size_t>(cache->NUM_WAY), RRPV_MAX),
-      view(cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), SAMPLER_WAYS(NUM_WAY), view(cache),
+      sampler(champsim::msl::get_num_samples(NUM_SET) * NUM_CPUS * static_cast<std::size_t>(SAMPLER_WAYS)),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), maxRRPV),
+      reprieve_count(static_cast<std::size_t>(NUM_SET * NUM_WAY), 0),
+      set_categorizer(champsim::msl::get_sample_rate(NUM_SET)),
+      sampler_tag_bits(cache->OFFSET_BITS)
 {
+  assert(NUM_WAY <= MAX_WAYS_SUPPORTED);
+  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });
 }
 
-long cand_aware_s1_g07_01::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
-                                   champsim::address ip, champsim::address full_addr, access_type type)
+int& cand_aware_s1_g07_01::get_rrpv(long set, long way) { return rrpv_values.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+uint8_t& cand_aware_s1_g07_01::get_reprieve_count(long set, long way) { return reprieve_count.at(static_cast<std::size_t>(set * NUM_WAY + way)); }
+
+// find replacement victim
+long cand_aware_s1_g07_01::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                       champsim::address full_addr, access_type type)
 {
   (void)triggering_cpu;
   (void)instr_id;
@@ -17,75 +33,143 @@ long cand_aware_s1_g07_01::find_victim(uint32_t triggering_cpu, uint64_t instr_i
   (void)full_addr;
   (void)type;
 
-  std::size_t base = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY);
+  auto set_begin = set * NUM_WAY;
 
-  for (;;) {
-    long fallback_way = -1;
-    long chosen_way = -1;
-
-    for (long w = 0; w < NUM_WAY; ++w) {
-      if (rrpv[base + static_cast<std::size_t>(w)] == RRPV_MAX) {
-        if (fallback_way < 0) {
-          fallback_way = w;
-        }
-        // Query the upper levels for this candidate; stop as soon as we find
-        // a "cold" block (not resident, or resident but not rereferenced).
-        champsim::address cand_addr = current_set[w].address;
-        bool resident = view.upper_resident(cand_addr);
-        bool hot = resident && view.upper_rereferenced(cand_addr);
-        if (!hot) {
-          chosen_way = w;
-          break;
-        }
-      }
-    }
-
-    if (chosen_way >= 0) {
-      return chosen_way;
-    }
-    if (fallback_way >= 0) {
-      // all tied candidates look "hot" upstream; evict the first one anyway
-      return fallback_way;
-    }
-
-    // no block at RRPV_MAX yet: age everyone and retry
-    for (long w = 0; w < NUM_WAY; ++w) {
-      if (rrpv[base + static_cast<std::size_t>(w)] < RRPV_MAX) {
-        ++rrpv[base + static_cast<std::size_t>(w)];
-      }
-    }
+  // Standard SRRIP aging: bring the maximum RRPV up to maxRRPV
+  int max_rrpv = -1;
+  for (long w = 0; w < NUM_WAY; ++w)
+    max_rrpv = std::max(max_rrpv, rrpv_values[static_cast<std::size_t>(set_begin + w)]);
+  if (max_rrpv < maxRRPV) {
+    int inc = maxRRPV - max_rrpv;
+    for (long w = 0; w < NUM_WAY; ++w)
+      rrpv_values[static_cast<std::size_t>(set_begin + w)] += inc;
   }
+
+  std::array<bool, MAX_WAYS_SUPPORTED> excluded{};
+
+  long victim_way = -1;
+  for (int attempt = 0; attempt <= MAX_PROTECT_CHECKS; ++attempt) {
+    // find the highest-RRPV way among the non-excluded candidates
+    int best = -1;
+    long best_way = -1;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (excluded[static_cast<std::size_t>(w)])
+        continue;
+      int r = rrpv_values[static_cast<std::size_t>(set_begin + w)];
+      if (r > best) {
+        best = r;
+        best_way = w;
+      }
+    }
+    victim_way = best_way;
+
+    if (attempt == MAX_PROTECT_CHECKS)
+      break; // final attempt: force eviction, no further query
+
+    // If this block has already exhausted its reprieve budget for this
+    // epoch (since fill or since its last genuine LLC hit), do not query
+    // again: evict it now. This bounds repeated rescues of streaming /
+    // non-converging upstream patterns (lbm, roms_s, milc) while still
+    // allowing up to MAX_REPRIEVES chances for genuinely multi-pass-reused
+    // blocks (mcf_s, wrf, cactusADM).
+    if (get_reprieve_count(set, victim_way) >= MAX_REPRIEVES) {
+      break;
+    }
+
+    // Inclusion-aware second look: is the upper-level hierarchy still
+    // actively using this block even though it shows no LLC-level reuse?
+    champsim::address cand_addr = current_set[victim_way].address;
+    bool resident = view.upper_resident(cand_addr);
+    bool rereferenced = resident && view.upper_rereferenced(cand_addr);
+
+    if (resident && rereferenced) {
+      // Give it another reprieve instead of evicting: it still ages out
+      // later if upper-level interest fades or the budget is exhausted.
+      rrpv_values[static_cast<std::size_t>(set_begin + victim_way)] = maxRRPV - 1;
+      get_reprieve_count(set, victim_way) += 1;
+      excluded[static_cast<std::size_t>(victim_way)] = true;
+      continue;
+    }
+
+    break; // not protected, evict this one
+  }
+
+  assert(victim_way >= 0 && victim_way < NUM_WAY);
+  return victim_way;
 }
 
+// called on every cache hit and cache fill
 void cand_aware_s1_g07_01::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
-                                                champsim::address victim_addr, access_type type, uint8_t hit)
+                                    champsim::address victim_addr, access_type type, uint8_t hit)
 {
-  (void)triggering_cpu;
-  (void)full_addr;
-  (void)ip;
   (void)victim_addr;
   (void)type;
+  using namespace champsim::data::data_literals;
 
-  if (hit != 0 && way >= 0 && way < NUM_WAY) {
-    std::size_t idx = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
-    rrpv[idx] = 0;
+  // update sampler (full associativity: SAMPLER_WAYS == NUM_WAY entries per sampled set)
+  if (set_categorizer.get_sample_category(set) == 0) {
+    auto s_idx = set / champsim::msl::get_sample_rate(NUM_SET);
+    auto s_set_begin =
+        std::next(std::begin(sampler), s_idx * SAMPLER_WAYS + champsim::msl::get_num_samples(NUM_SET) * SAMPLER_WAYS * triggering_cpu);
+    auto s_set_end = std::next(s_set_begin, SAMPLER_WAYS);
+
+    // check hit
+    auto match = std::find_if(s_set_begin, s_set_end, [addr = full_addr, shamt = sampler_tag_bits](auto x) {
+      return x.valid && x.address.slice_upper(shamt) == addr.slice_upper(shamt);
+    });
+    if (match != s_set_end) {
+      auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+      SHCT[triggering_cpu][SHCT_idx] -= 1;
+
+      match->used = true;
+    } else {
+      match = std::min_element(s_set_begin, s_set_end, [](auto x, auto y) { return x.last_used < y.last_used; });
+
+      if (!match->used) {
+        auto SHCT_idx = match->ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+        SHCT[triggering_cpu][SHCT_idx] += 1;
+      }
+
+      match->valid = true;
+      match->address = full_addr;
+      match->ip = ip;
+      match->used = false;
+    }
+
+    // update LRU state
+    match->last_used = access_count++;
   }
-  // On a miss (way == NUM_WAY) there is no state to index yet; insertion is
-  // handled in replacement_cache_fill.
+
+  if (hit) {
+    get_rrpv(set, way) = 0;
+    // A genuine LLC demand hit proves this block is truly useful: reset its
+    // reprieve budget so it can earn further protection in the future if it
+    // later becomes a borderline candidate again (helps mcf_s/wrf-style
+    // multi-pass reuse that one-shot caps would otherwise punish).
+    get_reprieve_count(set, way) = 0;
+  }
 }
 
-void cand_aware_s1_g07_01::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
-                                              champsim::address victim_addr, access_type type)
+void cand_aware_s1_g07_01::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,
+                                  access_type type)
 {
-  (void)triggering_cpu;
   (void)full_addr;
-  (void)ip;
   (void)victim_addr;
 
-  std::size_t idx = static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
-  rrpv[idx] = (type == access_type::PREFETCH) ? RRPV_INSERT_PREFETCH : RRPV_INSERT;
-}
+  // new residency period for this way: reset the reprieve budget
+  get_reprieve_count(set, way) = 0;
 
-void cand_aware_s1_g07_01::replacement_final_stats()
-{
+  // handle writeback access
+  if (access_type{type} == access_type::WRITE) {
+    get_rrpv(set, way) = maxRRPV - 1;
+    return;
+  }
+
+  using namespace champsim::data::data_literals;
+  // SHIP prediction
+  auto SHCT_idx = ip.slice_lower<32_b>().to<std::size_t>() % SHCT_PRIME;
+
+  get_rrpv(set, way) = maxRRPV - 1;
+  if (SHCT[triggering_cpu][SHCT_idx].is_max())
+    get_rrpv(set, way) = maxRRPV;
 }

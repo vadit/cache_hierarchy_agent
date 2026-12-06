@@ -1,0 +1,224 @@
+IDEA: The parent's grace-cycle filter is too permissive: it protects *any* max-RRPV line that is upper-level resident+re-referenced, every eviction round, with no memory, so marginal/streaming lines (lbm, omnetpp, wrf) get rescued repeatedly and the whole set gets aged in lock-step, inflating LLC MPKI. The fix adds two restrictions to the same mechanism: (1) only query the upper levels for lines whose SHiP signature does NOT already predict dead-on-arrival (skips the query entirely for streaming PCs, cutting traffic and false rescues), and (2) each physical block gets at most one grace extension per residency (a 1-bit `grace_used` flag reset on fill), so a line can be rescued once but not indefinitely re-protected by a non-terminating upstream access pattern. This keeps the mcf/cactusADM/roms_s wins (genuinely hot, SHiP-undecided lines still get one reprieve) while removing the repeated, indiscriminate protection that hurt lbm/omnetpp/wrf/gromacs.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "PC signature per block", "entries": 32768, "bits_per_entry": 4, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHCT (per-CPU, 16 entries x 3 bits)", "entries": 16, "bits_per_entry": 3, "reads_per_access": 1, "writes_per_access": 0.5},
+  {"name": "grace_used bit per block", "entries": 32768, "bits_per_entry": 1, "reads_per_access": 1, "writes_per_access": 0.2}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef CANDIDATE_POLICY_H
+#define CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "access_type.h"
+#include "cache.h"
+#include "hierarchy_view.h"
+#include "modules.h"
+#include "msl/fwcounter.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+public:
+  static constexpr int maxRRPV = 3;
+  static constexpr std::size_t SIG_BITS = 4;
+  static constexpr std::size_t SHCT_SIZE = std::size_t{1} << SIG_BITS; // 16 entries
+  static constexpr std::size_t SIG_MASK = SHCT_SIZE - 1;
+
+  long NUM_SET;
+  long NUM_WAY;
+
+  champsim::hierarchy_view view;
+
+  std::vector<uint8_t> rrpv_values;  // logically 2 bits/entry
+  std::vector<uint8_t> sig_table;    // logically 4 bits/entry
+  std::vector<uint8_t> grace_used;   // logically 1 bit/entry
+
+  std::vector<std::array<champsim::msl::fwcounter<3>, SHCT_SIZE>> SHCT;
+
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
+                   champsim::address full_addr, access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                champsim::address victim_addr, access_type type, uint8_t hit);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                              champsim::address victim_addr, access_type type);
+
+private:
+  int get_rrpv(long set, long way) const;
+  void set_rrpv(long set, long way, int value);
+  std::size_t signature_of(champsim::address ip) const;
+  void train_shct(uint32_t cpu, long set, long way, bool reused);
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+#include <cassert>
+
+#include "champsim.h"
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache), NUM_SET(cache->NUM_SET), NUM_WAY(cache->NUM_WAY), view(cache),
+      rrpv_values(static_cast<std::size_t>(NUM_SET * NUM_WAY), static_cast<uint8_t>(maxRRPV)),
+      sig_table(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0}),
+      grace_used(static_cast<std::size_t>(NUM_SET * NUM_WAY), uint8_t{0})
+{
+  std::generate_n(std::back_inserter(SHCT), NUM_CPUS, []() -> typename decltype(SHCT)::value_type { return {}; });
+}
+
+int CANDIDATE_POLICY::get_rrpv(long set, long way) const
+{
+  return rrpv_values[static_cast<std::size_t>(set * NUM_WAY + way)];
+}
+
+void CANDIDATE_POLICY::set_rrpv(long set, long way, int value)
+{
+  if (value < 0)
+    value = 0;
+  if (value > maxRRPV)
+    value = maxRRPV;
+  rrpv_values[static_cast<std::size_t>(set * NUM_WAY + way)] = static_cast<uint8_t>(value);
+}
+
+std::size_t CANDIDATE_POLICY::signature_of(champsim::address ip) const
+{
+  uint64_t v = ip.to<uint64_t>();
+  uint64_t h = (v >> 2) ^ (v >> 7) ^ (v >> 13) ^ (v >> 19);
+  return static_cast<std::size_t>(h & SIG_MASK);
+}
+
+void CANDIDATE_POLICY::train_shct(uint32_t cpu, long set, long way, bool reused)
+{
+  auto idx = static_cast<std::size_t>(sig_table[static_cast<std::size_t>(set * NUM_WAY + way)]) & SIG_MASK;
+  auto cpu_idx = (cpu < SHCT.size()) ? cpu : 0u;
+  if (reused)
+    SHCT[cpu_idx][idx] -= 1; // reused while resident -> looks more "live"
+  else
+    SHCT[cpu_idx][idx] += 1; // evicted without a hit -> looks more "dead"
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                                    champsim::address ip, champsim::address full_addr, access_type type)
+{
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  // Step 1: align so the current maximum RRPV in the set equals maxRRPV.
+  int cur_max = 0;
+  for (long w = 0; w < NUM_WAY; ++w)
+    cur_max = std::max(cur_max, get_rrpv(set, w));
+  int delta = maxRRPV - cur_max;
+  if (delta != 0) {
+    for (long w = 0; w < NUM_WAY; ++w)
+      set_rrpv(set, w, get_rrpv(set, w) + delta);
+  }
+
+  auto cpu_idx = (triggering_cpu < SHCT.size()) ? triggering_cpu : 0u;
+
+  // Step 2: scan for a victim among maxRRPV ways. On the first round, a line
+  // whose SHiP signature does NOT predict dead-on-arrival, and which has not
+  // yet used its one-time grace extension, may be rescued once if the upper
+  // levels show it is resident AND actively re-referenced there. Once a block
+  // uses its grace, it cannot be rescued again until it is refilled.
+  for (int round = 0; round < 2; ++round) {
+    bool any_at_max = false;
+    for (long w = 0; w < NUM_WAY; ++w) {
+      if (get_rrpv(set, w) != maxRRPV)
+        continue;
+      any_at_max = true;
+      auto idx = static_cast<std::size_t>(set * NUM_WAY + w);
+      auto sig = static_cast<std::size_t>(sig_table[idx]) & SIG_MASK;
+      bool predicted_dead = SHCT[cpu_idx][sig].is_max();
+
+      bool protect = false;
+      if (!predicted_dead && round == 0 && grace_used[idx] == 0) {
+        auto addr = current_set[w].address;
+        if (view.upper_resident(addr) && view.upper_rereferenced(addr))
+          protect = true;
+      }
+
+      if (protect) {
+        grace_used[idx] = 1;
+        set_rrpv(set, w, maxRRPV - 1);
+      } else {
+        train_shct(triggering_cpu, set, w, current_set[w].reused);
+        return w;
+      }
+    }
+    if (!any_at_max)
+      break; // shouldn't happen given the alignment step, but be safe
+
+    // Everyone eligible was protected this round: age the whole set towards
+    // maxRRPV and retry once more; grace is already consumed so round 1 will
+    // force an eviction.
+    for (long w = 0; w < NUM_WAY; ++w) {
+      int r = get_rrpv(set, w);
+      if (r < maxRRPV)
+        set_rrpv(set, w, r + 1);
+    }
+  }
+
+  // Fallback (extremely rare).
+  train_shct(triggering_cpu, set, 0, current_set[0].reused);
+  return 0;
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)ip;
+  (void)victim_addr;
+  (void)type;
+
+  if (hit)
+    set_rrpv(set, way, 0);
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  (void)full_addr;
+  (void)victim_addr;
+
+  auto idx = static_cast<std::size_t>(set * NUM_WAY + way);
+  grace_used[idx] = 0; // fresh residency: grace extension available again
+
+  if (type == access_type::WRITE) {
+    // Writeback fill from L2: no useful PC signature, insert at a moderately
+    // distant RRPV without touching the predictor.
+    sig_table[idx] = 0;
+    set_rrpv(set, way, maxRRPV - 1);
+    return;
+  }
+
+  auto sig = signature_of(ip);
+  sig_table[idx] = static_cast<uint8_t>(sig);
+
+  auto cpu_idx = (triggering_cpu < SHCT.size()) ? triggering_cpu : 0u;
+  if (SHCT[cpu_idx][sig].is_max())
+    set_rrpv(set, way, maxRRPV);     // predicted dead-on-arrival: evict soon
+  else
+    set_rrpv(set, way, maxRRPV - 1); // predicted potentially useful
+}
+```
