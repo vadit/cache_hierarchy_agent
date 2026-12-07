@@ -1,0 +1,11 @@
+{
+ "id": "g01_07",
+ "generation": 1,
+ "status": "pending_llm",
+ "operator": "crossover",
+ "parents": [
+  "seed_srrip",
+  "seed_lru"
+ ],
+ "repairs": 0
+}

@@ -1,0 +1,96 @@
+{
+ "id": "seed_lru",
+ "generation": 0,
+ "status": "evaluated",
+ "seed_of": "lru",
+ "baseline_config": "bl07_incl_l2lru512k_llclru",
+ "idea": "The repository lru policy (baseline bl07_incl_l2lru512k_llclru).",
+ "l2_policy": "lru",
+ "header": "#ifndef REPLACEMENT_LRU_H\n#define REPLACEMENT_LRU_H\n\n#include <vector>\n\n#include \"cache.h\"\n#include \"modules.h\"\n\nclass CANDIDATE_POLICY : public champsim::modules::replacement\n{\n  long NUM_WAY;\n  std::vector<uint64_t> last_used_cycles;\n  uint64_t cycle = 0;\n\npublic:\n  explicit CANDIDATE_POLICY(CACHE* cache);\n  CANDIDATE_POLICY(CACHE* cache, long sets, long ways);\n\n  // void initialize_replacement();\n  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                   champsim::address full_addr, access_type type);\n  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                              access_type type);\n  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                access_type type, uint8_t hit);\n  // void replacement_final_stats()\n};\n\n#endif\n",
+ "source": "#include \"CANDIDATE_POLICY.h\"\n\n#include <algorithm>\n#include <cassert>\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache) : CANDIDATE_POLICY(cache, cache->NUM_SET, cache->NUM_WAY) {}\n\nCANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache, long sets, long ways) : replacement(cache), NUM_WAY(ways), last_used_cycles(static_cast<std::size_t>(sets * ways), 0) {}\n\nlong CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,\n                      champsim::address full_addr, access_type type)\n{\n  auto begin = std::next(std::begin(last_used_cycles), set * NUM_WAY);\n  auto end = std::next(begin, NUM_WAY);\n\n  // Find the way whose last use cycle is most distant\n  auto victim = std::min_element(begin, end);\n  assert(begin <= victim);\n  assert(victim < end);\n  return std::distance(begin, victim);\n}\n\nvoid CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,\n                                 access_type type)\n{\n  // Mark the way as being used on the current cycle\n  last_used_cycles.at((std::size_t)(set * NUM_WAY + way)) = cycle++;\n}\n\nvoid CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,\n                                   champsim::address victim_addr, access_type type, uint8_t hit)\n{\n  // Mark the way as being used on the current cycle\n  if (hit && access_type{type} != access_type::WRITE) // Skip this for writeback hits\n    last_used_cycles.at((std::size_t)(set * NUM_WAY + way)) = cycle++;\n}\n",
+ "score": {
+  "fitness": 1.0,
+  "complete": true,
+  "missing": [],
+  "worst_trace": "435.gromacs-228B",
+  "worst_speedup": 1.0,
+  "per_trace": {
+   "435.gromacs-228B": {
+    "speedup": 1.0,
+    "ipc": 2.043653563693416,
+    "llc_demand_mpki": 1.0369099896309,
+    "l2_demand_mpki": 1.9740499802595002,
+    "llc_back_inval_pki": 0.0016299999837000002,
+    "llc_hier_queries_pki": 0.0
+   },
+   "654.roms_s-1613B": {
+    "speedup": 1.0,
+    "ipc": 0.9033875851003527,
+    "llc_demand_mpki": 2.79618,
+    "l2_demand_mpki": 2.82593,
+    "llc_back_inval_pki": 0.0,
+    "llc_hier_queries_pki": 0.0
+   },
+   "436.cactusADM-1804B": {
+    "speedup": 1.0,
+    "ipc": 0.9116139681026462,
+    "llc_demand_mpki": 4.992679900146403,
+    "l2_demand_mpki": 5.124809897503803,
+    "llc_back_inval_pki": 0.007419999851600003,
+    "llc_hier_queries_pki": 0.0
+   },
+   "481.wrf-1281B": {
+    "speedup": 1.0,
+    "ipc": 0.7702906832856573,
+    "llc_demand_mpki": 7.33712,
+    "l2_demand_mpki": 7.36628,
+    "llc_back_inval_pki": 0.04497,
+    "llc_hier_queries_pki": 0.0
+   },
+   "471.omnetpp-188B": {
+    "speedup": 1.0,
+    "ipc": 0.3193619403920519,
+    "llc_demand_mpki": 17.15137,
+    "l2_demand_mpki": 21.7961,
+    "llc_back_inval_pki": 0.02256,
+    "llc_hier_queries_pki": 0.0
+   },
+   "433.milc-337B": {
+    "speedup": 1.0,
+    "ipc": 0.5527140288957224,
+    "llc_demand_mpki": 18.55961925761523,
+    "l2_demand_mpki": 18.569049257238028,
+    "llc_back_inval_pki": 2.999999880000005e-05,
+    "llc_hier_queries_pki": 0.0
+   },
+   "470.lbm-1274B": {
+    "speedup": 1.0,
+    "ipc": 0.6149912111915262,
+    "llc_demand_mpki": 28.424179431516414,
+    "l2_demand_mpki": 28.575349428493013,
+    "llc_back_inval_pki": 0.0053399998932000025,
+    "llc_hier_queries_pki": 0.0
+   },
+   "605.mcf_s-1644B": {
+    "speedup": 1.0,
+    "ipc": 0.15519475033043986,
+    "llc_demand_mpki": 75.28375698864971,
+    "l2_demand_mpki": 84.47173662113053,
+    "llc_back_inval_pki": 0.28583998856640047,
+    "llc_hier_queries_pki": 0.0
+   }
+  }
+ },
+ "parents": [],
+ "storage_table": [
+  {
+   "name": "LRU stack position per block",
+   "entries": 32768,
+   "bits_per_entry": 4,
+   "bits": 131072,
+   "reads_per_access": 1.0,
+   "writes_per_access": 1.0
+  }
+ ],
+ "storage_bits": 131072
+}

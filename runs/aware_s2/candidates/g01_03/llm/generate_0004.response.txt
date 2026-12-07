@@ -1,0 +1,204 @@
+IDEA: Keep SRRIP's RRPV mechanics but add two changes: (1) SHIP-lite PC-signature insertion — a 5-bit PC signature is stored per block and used to index a small 2-bit saturating-counter table that predicts reuse; blocks from signatures with history of reuse are inserted at RRPV=0, others at RRPV=MAX (fast eviction), and the counter is trained from the victim's hardware `reused` bit at eviction time. (2) Inclusion-aware eviction: before finally evicting the RRPV-max candidate, we query the upper levels (at most twice per eviction) and if the candidate is still resident and actively re-referenced in L2/L1, we give it one extra RRPV decrement instead of evicting it, reducing needless back-invalidations of hot upper-level lines. This should help both PC-predictable reuse (wrf, cactusADM, milc) and the inclusion-victim problem that plagues plain SRRIP on omnetpp/lbm/mcf.
+
+L2_POLICY: lru
+
+STORAGE:
+```json
+[
+  {"name": "RRPV per block", "entries": 32768, "bits_per_entry": 2, "reads_per_access": 2, "writes_per_access": 1},
+  {"name": "PC signature per block", "entries": 32768, "bits_per_entry": 5, "reads_per_access": 1, "writes_per_access": 1},
+  {"name": "SHIP outcome counter table", "entries": 32, "bits_per_entry": 2, "reads_per_access": 1, "writes_per_access": 0.5}
+]
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.h
+#ifndef REPLACEMENT_CANDIDATE_POLICY_H
+#define REPLACEMENT_CANDIDATE_POLICY_H
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "access_type.h"
+#include "cache.h"
+#include "modules.h"
+#include "hierarchy_view.h"
+
+class CANDIDATE_POLICY : public champsim::modules::replacement
+{
+public:
+  explicit CANDIDATE_POLICY(CACHE* cache);
+
+  long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                   champsim::address ip, champsim::address full_addr, access_type type);
+  void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                champsim::address victim_addr, access_type type, uint8_t hit);
+  void replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                              champsim::address victim_addr, access_type type);
+
+private:
+  static constexpr int MAX_RRPV = 3;
+  static constexpr int SIG_BITS = 5;
+  static constexpr int SIG_TABLE_SIZE = 1 << SIG_BITS; // 32
+  static constexpr int SIG_MASK = SIG_TABLE_SIZE - 1;
+
+  const long NUM_SET;
+  const long NUM_WAY;
+
+  std::vector<uint8_t> rrpv; // NUM_SET*NUM_WAY entries, 2 bits used
+  std::vector<uint8_t> sig;  // NUM_SET*NUM_WAY entries, 5 bits used
+  std::array<uint8_t, SIG_TABLE_SIZE> ship_table{}; // 2-bit saturating counters
+
+  champsim::hierarchy_view view;
+
+  inline std::size_t idx(long set, long way) const
+  {
+    return static_cast<std::size_t>(set) * static_cast<std::size_t>(NUM_WAY) + static_cast<std::size_t>(way);
+  }
+
+  uint8_t compute_sig(champsim::address ip) const;
+};
+
+#endif
+```
+
+```cpp
+// FILE: CANDIDATE_POLICY.cc
+#include "CANDIDATE_POLICY.h"
+
+#include <algorithm>
+
+CANDIDATE_POLICY::CANDIDATE_POLICY(CACHE* cache)
+    : replacement(cache),
+      NUM_SET(cache->NUM_SET),
+      NUM_WAY(cache->NUM_WAY),
+      rrpv(static_cast<std::size_t>(cache->NUM_SET) * static_cast<std::size_t>(cache->NUM_WAY), static_cast<uint8_t>(MAX_RRPV)),
+      sig(static_cast<std::size_t>(cache->NUM_SET) * static_cast<std::size_t>(cache->NUM_WAY), 0),
+      view(cache)
+{
+  ship_table.fill(2); // start "weakly reused" so we do not over-penalize early
+}
+
+uint8_t CANDIDATE_POLICY::compute_sig(champsim::address ip) const
+{
+  uint64_t v = ip.to<uint64_t>();
+  v ^= (v >> 5);
+  v ^= (v >> 11);
+  return static_cast<uint8_t>(v & static_cast<uint64_t>(SIG_MASK));
+}
+
+long CANDIDATE_POLICY::find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set,
+                                    champsim::address ip, champsim::address full_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)instr_id;
+  (void)ip;
+  (void)full_addr;
+  (void)type;
+
+  long chosen_way = 0;
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    // find current maximum RRPV
+    long best_way = 0;
+    uint8_t best_val = rrpv[idx(set, 0)];
+    for (long w = 1; w < NUM_WAY; ++w) {
+      uint8_t v = rrpv[idx(set, w)];
+      if (v > best_val) {
+        best_val = v;
+        best_way = w;
+      }
+    }
+
+    if (best_val < static_cast<uint8_t>(MAX_RRPV)) {
+      uint8_t diff = static_cast<uint8_t>(MAX_RRPV - best_val);
+      for (long w = 0; w < NUM_WAY; ++w) {
+        uint8_t v = rrpv[idx(set, w)];
+        int nv = static_cast<int>(v) + static_cast<int>(diff);
+        if (nv > MAX_RRPV) nv = MAX_RRPV;
+        rrpv[idx(set, w)] = static_cast<uint8_t>(nv);
+      }
+      // recompute best way after aging (there may be ties at MAX_RRPV)
+      best_way = 0;
+      best_val = rrpv[idx(set, 0)];
+      for (long w = 1; w < NUM_WAY; ++w) {
+        uint8_t v = rrpv[idx(set, w)];
+        if (v > best_val) {
+          best_val = v;
+          best_way = w;
+        }
+      }
+    }
+
+    champsim::address cand_addr = current_set[best_way].address;
+    bool protect = view.upper_resident(cand_addr) && view.upper_rereferenced(cand_addr);
+
+    chosen_way = best_way;
+
+    if (!protect) {
+      break;
+    }
+
+    // Give it one more chance instead of evicting a hot upper-level-resident block.
+    rrpv[idx(set, best_way)] = static_cast<uint8_t>(MAX_RRPV - 1);
+    // loop continues (bounded to 2 total attempts); on second failure we evict anyway.
+  }
+
+  // Train the SHIP outcome table based on whether the evicted block was ever reused in the LLC.
+  uint8_t evicted_sig = sig[idx(set, chosen_way)];
+  if (!current_set[chosen_way].reused) {
+    if (ship_table[evicted_sig] > 0) {
+      ship_table[evicted_sig]--;
+    }
+  }
+
+  return chosen_way;
+}
+
+void CANDIDATE_POLICY::update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                                 champsim::address victim_addr, access_type type, uint8_t hit)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)ip;
+  (void)victim_addr;
+
+  if (way >= NUM_WAY) {
+    return; // miss marker, nothing to index
+  }
+
+  if (hit) {
+    rrpv[idx(set, way)] = 0;
+    if (type != access_type::WRITE) {
+      uint8_t s = sig[idx(set, way)];
+      if (ship_table[s] < 3) {
+        ship_table[s]++;
+      }
+    }
+  }
+}
+
+void CANDIDATE_POLICY::replacement_cache_fill(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip,
+                                               champsim::address victim_addr, access_type type)
+{
+  (void)triggering_cpu;
+  (void)full_addr;
+  (void)victim_addr;
+
+  uint8_t s = compute_sig(ip);
+  sig[idx(set, way)] = s;
+
+  if (type == access_type::WRITE || type == access_type::PREFETCH) {
+    rrpv[idx(set, way)] = static_cast<uint8_t>(MAX_RRPV - 1);
+    return;
+  }
+
+  uint8_t predicted = ship_table[s];
+  if (predicted >= 2) {
+    rrpv[idx(set, way)] = 0;
+  } else {
+    rrpv[idx(set, way)] = static_cast<uint8_t>(MAX_RRPV);
+  }
+}
+```

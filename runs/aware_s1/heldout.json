@@ -1,0 +1,541 @@
+[
+ {
+  "policy": "g06_04",
+  "search_fitness": 1.0559437729830192,
+  "heldout": {
+   "fitness": 1.0359337304588065,
+   "complete": true,
+   "missing": [],
+   "worst_trace": "410.bwaves-2097B",
+   "worst_speedup": 0.9187689314145351,
+   "per_trace": {
+    "625.x264_s-39B": {
+     "speedup": 1.0493071414889736,
+     "ipc": 1.8756727944395457,
+     "llc_demand_mpki": 1.7323099653538008,
+     "l2_demand_mpki": 2.2930999541380013,
+     "llc_back_inval_pki": 0.6057599878848002,
+     "llc_hier_queries_pki": 1.711279965774401
+    },
+    "434.zeusmp-10B": {
+     "speedup": 0.9756398182140524,
+     "ipc": 1.4413729364945522,
+     "llc_demand_mpki": 2.483669900653204,
+     "l2_demand_mpki": 3.362709865491605,
+     "llc_back_inval_pki": 1.6241599350336027,
+     "llc_hier_queries_pki": 1.8552399257904029
+    },
+    "628.pop2_s-17B": {
+     "speedup": 0.9980708374071929,
+     "ipc": 1.439759532514687,
+     "llc_demand_mpki": 3.75578,
+     "l2_demand_mpki": 5.78097,
+     "llc_back_inval_pki": 1.29874,
+     "llc_hier_queries_pki": 3.60066
+    },
+    "437.leslie3d-273B": {
+     "speedup": 1.0288390777790195,
+     "ipc": 0.6894038015242304,
+     "llc_demand_mpki": 8.47612,
+     "l2_demand_mpki": 8.85427,
+     "llc_back_inval_pki": 9.47411,
+     "llc_hier_queries_pki": 2.69074
+    },
+    "410.bwaves-2097B": {
+     "speedup": 0.9187689314145351,
+     "ipc": 0.7060354870514753,
+     "llc_demand_mpki": 19.831429603371408,
+     "l2_demand_mpki": 20.06298959874021,
+     "llc_back_inval_pki": 22.48482955030341,
+     "llc_hier_queries_pki": 8.162999836740005
+    },
+    "462.libquantum-1343B": {
+     "speedup": 1.0528949080721837,
+     "ipc": 0.328103057800413,
+     "llc_demand_mpki": 22.54655,
+     "l2_demand_mpki": 23.75601,
+     "llc_back_inval_pki": 30.84091,
+     "llc_hier_queries_pki": 0.12572
+    },
+    "450.soplex-247B": {
+     "speedup": 1.1207389081520986,
+     "ipc": 0.2883349658474163,
+     "llc_demand_mpki": 25.186219244413422,
+     "l2_demand_mpki": 39.005438829836834,
+     "llc_back_inval_pki": 19.33642941990712,
+     "llc_hier_queries_pki": 14.475549565733514
+    },
+    "429.mcf-217B": {
+     "speedup": 1.1637482862319128,
+     "ipc": 0.18752352716982174,
+     "llc_demand_mpki": 45.11873864643784,
+     "l2_demand_mpki": 53.030928409072146,
+     "llc_back_inval_pki": 58.404418247867454,
+     "llc_hier_queries_pki": 2.6505599204832024
+    }
+   }
+  }
+ },
+ {
+  "policy": "bl07_incl_l2lru512k_llclru",
+  "search_fitness": null,
+  "heldout": {
+   "fitness": 1.0,
+   "complete": true,
+   "missing": [],
+   "worst_trace": "625.x264_s-39B",
+   "worst_speedup": 1.0,
+   "per_trace": {
+    "625.x264_s-39B": {
+     "speedup": 1.0,
+     "ipc": 1.7875345742696023,
+     "llc_demand_mpki": 1.822889963542201,
+     "l2_demand_mpki": 2.288249954235001,
+     "llc_back_inval_pki": 0.020079999598400008,
+     "llc_hier_queries_pki": 0.0
+    },
+    "434.zeusmp-10B": {
+     "speedup": 1.0,
+     "ipc": 1.4773617369707632,
+     "llc_demand_mpki": 2.031829918726803,
+     "l2_demand_mpki": 3.311129867554805,
+     "llc_back_inval_pki": 0.0075999996960000125,
+     "llc_hier_queries_pki": 0.0
+    },
+    "628.pop2_s-17B": {
+     "speedup": 1.0,
+     "ipc": 1.4425424314119037,
+     "llc_demand_mpki": 3.79781,
+     "l2_demand_mpki": 5.80304,
+     "llc_back_inval_pki": 0.07577,
+     "llc_hier_queries_pki": 0.0
+    },
+    "437.leslie3d-273B": {
+     "speedup": 1.0,
+     "ipc": 0.6700793315631669,
+     "llc_demand_mpki": 8.57827,
+     "l2_demand_mpki": 8.60018,
+     "llc_back_inval_pki": 0.00071,
+     "llc_hier_queries_pki": 0.0
+    },
+    "410.bwaves-2097B": {
+     "speedup": 1.0,
+     "ipc": 0.7684581649539066,
+     "llc_demand_mpki": 18.351709632965807,
+     "l2_demand_mpki": 18.394379632112408,
+     "llc_back_inval_pki": 0.00029999999400000016,
+     "llc_hier_queries_pki": 0.0
+    },
+    "462.libquantum-1343B": {
+     "speedup": 1.0,
+     "ipc": 0.31161994923231134,
+     "llc_demand_mpki": 23.7555,
+     "l2_demand_mpki": 23.76371,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "450.soplex-247B": {
+     "speedup": 1.0,
+     "ipc": 0.2572722011791577,
+     "llc_demand_mpki": 30.50012908499613,
+     "l2_demand_mpki": 39.066268828011935,
+     "llc_back_inval_pki": 0.007929999762100008,
+     "llc_hier_queries_pki": 0.0
+    },
+    "429.mcf-217B": {
+     "speedup": 1.0,
+     "ipc": 0.16113753239285275,
+     "llc_demand_mpki": 52.97276841081695,
+     "l2_demand_mpki": 53.07763840767085,
+     "llc_back_inval_pki": 0.008239999752800008,
+     "llc_hier_queries_pki": 0.0
+    }
+   }
+  }
+ },
+ {
+  "policy": "bl08_incl_l2lru512k_llcsrrip",
+  "search_fitness": null,
+  "heldout": {
+   "fitness": 0.8374971863396234,
+   "complete": true,
+   "missing": [],
+   "worst_trace": "410.bwaves-2097B",
+   "worst_speedup": 0.6692072439952617,
+   "per_trace": {
+    "625.x264_s-39B": {
+     "speedup": 0.7671985059925932,
+     "ipc": 1.371393854789745,
+     "llc_demand_mpki": 3.3998699320026016,
+     "l2_demand_mpki": 3.4093599318128014,
+     "llc_back_inval_pki": 5.239549895209002,
+     "llc_hier_queries_pki": 0.0
+    },
+    "434.zeusmp-10B": {
+     "speedup": 0.744811201988985,
+     "ipc": 1.100355571085729,
+     "llc_demand_mpki": 4.885509804579608,
+     "l2_demand_mpki": 5.228639790854408,
+     "llc_back_inval_pki": 7.391569704337212,
+     "llc_hier_queries_pki": 0.0
+    },
+    "628.pop2_s-17B": {
+     "speedup": 0.6862383029009214,
+     "ipc": 0.9899278699946735,
+     "llc_demand_mpki": 6.9078,
+     "l2_demand_mpki": 7.3415,
+     "llc_back_inval_pki": 9.79912,
+     "llc_hier_queries_pki": 0.0
+    },
+    "437.leslie3d-273B": {
+     "speedup": 0.8404918255000101,
+     "ipc": 0.5631962006153527,
+     "llc_demand_mpki": 10.55792,
+     "l2_demand_mpki": 10.95903,
+     "llc_back_inval_pki": 15.95666,
+     "llc_hier_queries_pki": 0.0
+    },
+    "410.bwaves-2097B": {
+     "speedup": 0.6692072439952617,
+     "ipc": 0.51425777069446,
+     "llc_demand_mpki": 27.819339443613213,
+     "l2_demand_mpki": 27.819339443613213,
+     "llc_back_inval_pki": 44.03820911923582,
+     "llc_hier_queries_pki": 0.0
+    },
+    "462.libquantum-1343B": {
+     "speedup": 1.0486329145189273,
+     "ipc": 0.3267749355857188,
+     "llc_demand_mpki": 22.569729097210836,
+     "l2_demand_mpki": 23.79554904817804,
+     "llc_back_inval_pki": 31.16800875327965,
+     "llc_hier_queries_pki": 0.0
+    },
+    "450.soplex-247B": {
+     "speedup": 0.8219713460861414,
+     "ipc": 0.21147037751377684,
+     "llc_demand_mpki": 41.287098761387035,
+     "l2_demand_mpki": 44.60150866195474,
+     "llc_back_inval_pki": 57.855078264347654,
+     "llc_hier_queries_pki": 0.0
+    },
+    "429.mcf-217B": {
+     "speedup": 1.2731033449246214,
+     "ipc": 0.20514473148224038,
+     "llc_demand_mpki": 40.24339919513202,
+     "l2_demand_mpki": 53.74196892516063,
+     "llc_back_inval_pki": 54.03485891930283,
+     "llc_hier_queries_pki": 0.0
+    }
+   }
+  }
+ },
+ {
+  "policy": "bl19_incl_l2lru512k_llcship",
+  "search_fitness": null,
+  "heldout": {
+   "fitness": 1.0307204859481374,
+   "complete": true,
+   "missing": [],
+   "worst_trace": "410.bwaves-2097B",
+   "worst_speedup": 0.9547175690890883,
+   "per_trace": {
+    "625.x264_s-39B": {
+     "speedup": 1.0434203155292656,
+     "ipc": 1.8651498895038598,
+     "llc_demand_mpki": 1.7546999649060009,
+     "l2_demand_mpki": 2.311179953776401,
+     "llc_back_inval_pki": 0.4802399903952002,
+     "llc_hier_queries_pki": 0.0
+    },
+    "434.zeusmp-10B": {
+     "speedup": 0.9819635751487237,
+     "ipc": 1.450715413023739,
+     "llc_demand_mpki": 2.338379906464804,
+     "l2_demand_mpki": 3.3125098674996054,
+     "llc_back_inval_pki": 1.343239946270402,
+     "llc_hier_queries_pki": 0.0
+    },
+    "628.pop2_s-17B": {
+     "speedup": 0.9936085711998951,
+     "ipc": 1.4333225241704044,
+     "llc_demand_mpki": 3.81307,
+     "l2_demand_mpki": 5.86315,
+     "llc_back_inval_pki": 1.26507,
+     "llc_hier_queries_pki": 0.0
+    },
+    "437.leslie3d-273B": {
+     "speedup": 0.9809039887997841,
+     "ipc": 0.6572834891426035,
+     "llc_demand_mpki": 8.72401,
+     "l2_demand_mpki": 8.79072,
+     "llc_back_inval_pki": 8.3678,
+     "llc_hier_queries_pki": 0.0
+    },
+    "410.bwaves-2097B": {
+     "speedup": 0.9547175690890883,
+     "ipc": 0.7336605111914554,
+     "llc_demand_mpki": 19.0714398092856,
+     "l2_demand_mpki": 19.323899806761002,
+     "llc_back_inval_pki": 19.7822398021776,
+     "llc_hier_queries_pki": 0.0
+    },
+    "462.libquantum-1343B": {
+     "speedup": 1.0355383322815965,
+     "ipc": 0.32269440253370346,
+     "llc_demand_mpki": 22.83612931491612,
+     "l2_demand_mpki": 23.756529287304122,
+     "llc_back_inval_pki": 27.845509164634727,
+     "llc_hier_queries_pki": 0.0
+    },
+    "450.soplex-247B": {
+     "speedup": 1.1147406310894137,
+     "ipc": 0.2867917759042169,
+     "llc_demand_mpki": 25.339259239822223,
+     "l2_demand_mpki": 39.05537882833864,
+     "llc_back_inval_pki": 18.469139445925816,
+     "llc_hier_queries_pki": 0.0
+    },
+    "429.mcf-217B": {
+     "speedup": 1.15748625178973,
+     "ipc": 0.18651447839204932,
+     "llc_demand_mpki": 45.506848634794544,
+     "l2_demand_mpki": 52.96806841095795,
+     "llc_back_inval_pki": 58.580508242584756,
+     "llc_hier_queries_pki": 0.0
+    }
+   }
+  }
+ },
+ {
+  "policy": "bl11_incl_l2lru512k_llcqbs_lru",
+  "search_fitness": null,
+  "heldout": {
+   "fitness": 1.0009717573884775,
+   "complete": true,
+   "missing": [],
+   "worst_trace": "410.bwaves-2097B",
+   "worst_speedup": 0.9998194042154441,
+   "per_trace": {
+    "625.x264_s-39B": {
+     "speedup": 1.001936424837138,
+     "ipc": 1.790996000616461,
+     "llc_demand_mpki": 1.8141499637170009,
+     "l2_demand_mpki": 2.277859954442801,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "434.zeusmp-10B": {
+     "speedup": 1.0005288795740914,
+     "ipc": 1.4781430834169913,
+     "llc_demand_mpki": 2.0270399189184034,
+     "l2_demand_mpki": 3.3085098676596054,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "628.pop2_s-17B": {
+     "speedup": 1.003993973201917,
+     "ipc": 1.448303907225591,
+     "llc_demand_mpki": 3.75075,
+     "l2_demand_mpki": 5.75986,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "437.leslie3d-273B": {
+     "speedup": 1.00025920024646,
+     "ipc": 0.6702530162910558,
+     "llc_demand_mpki": 8.57786,
+     "l2_demand_mpki": 8.59975,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "410.bwaves-2097B": {
+     "speedup": 0.9998194042154441,
+     "ipc": 0.7683193846487084,
+     "llc_demand_mpki": 18.351709816482902,
+     "l2_demand_mpki": 18.3943598160564,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "462.libquantum-1343B": {
+     "speedup": 1.0,
+     "ipc": 0.31161994923231134,
+     "llc_demand_mpki": 23.7555,
+     "l2_demand_mpki": 23.76371,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "450.soplex-247B": {
+     "speedup": 0.9998687218137393,
+     "ipc": 0.25723842695121163,
+     "llc_demand_mpki": 30.50367,
+     "l2_demand_mpki": 39.07789,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "429.mcf-217B": {
+     "speedup": 1.0013746498930487,
+     "ipc": 0.1613590400845227,
+     "llc_demand_mpki": 52.96744841097655,
+     "l2_demand_mpki": 53.07486840775395,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    }
+   }
+  }
+ },
+ {
+  "policy": "bl12_incl_l2lru512k_llcqbs_srrip",
+  "search_fitness": null,
+  "heldout": {
+   "fitness": 1.0026399387100657,
+   "complete": true,
+   "missing": [],
+   "worst_trace": "462.libquantum-1343B",
+   "worst_speedup": 0.9949876488705508,
+   "per_trace": {
+    "625.x264_s-39B": {
+     "speedup": 1.0165747015924067,
+     "ipc": 1.8171624264242305,
+     "llc_demand_mpki": 1.7806999643860009,
+     "l2_demand_mpki": 2.277519954449601,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "434.zeusmp-10B": {
+     "speedup": 0.9986756763168789,
+     "ipc": 1.4754052318339559,
+     "llc_demand_mpki": 2.065779917368803,
+     "l2_demand_mpki": 3.3083698676652054,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "628.pop2_s-17B": {
+     "speedup": 0.9975154800267394,
+     "ipc": 1.438958405928785,
+     "llc_demand_mpki": 3.76411,
+     "l2_demand_mpki": 5.75926,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "437.leslie3d-273B": {
+     "speedup": 0.9985747986256935,
+     "ipc": 0.6691243335789288,
+     "llc_demand_mpki": 8.57788,
+     "l2_demand_mpki": 8.59976,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "410.bwaves-2097B": {
+     "speedup": 1.0001507150408229,
+     "ipc": 0.7685739831576083,
+     "llc_demand_mpki": 18.3518398164816,
+     "l2_demand_mpki": 18.3943598160564,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "462.libquantum-1343B": {
+     "speedup": 0.9949876488705508,
+     "ipc": 0.31005800062781785,
+     "llc_demand_mpki": 23.75556,
+     "l2_demand_mpki": 23.76371,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "450.soplex-247B": {
+     "speedup": 1.0148956323712814,
+     "ipc": 0.26110443330727284,
+     "llc_demand_mpki": 29.6820397031796,
+     "l2_demand_mpki": 39.060599609394,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "429.mcf-217B": {
+     "speedup": 0.9999803416080979,
+     "ipc": 0.16113436468809084,
+     "llc_demand_mpki": 52.95546841133595,
+     "l2_demand_mpki": 53.07488840775335,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    }
+   }
+  }
+ },
+ {
+  "policy": "bl20_incl_l2lru512k_llcqbs_ship",
+  "search_fitness": null,
+  "heldout": {
+   "fitness": 1.0052305208858678,
+   "complete": true,
+   "missing": [],
+   "worst_trace": "462.libquantum-1343B",
+   "worst_speedup": 0.9934361071584981,
+   "per_trace": {
+    "625.x264_s-39B": {
+     "speedup": 1.028868356305788,
+     "ipc": 1.8391377592685323,
+     "llc_demand_mpki": 1.7548699649026007,
+     "l2_demand_mpki": 2.277719954445601,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "434.zeusmp-10B": {
+     "speedup": 0.9992278773820154,
+     "ipc": 1.476221032558703,
+     "llc_demand_mpki": 2.0763099169476034,
+     "l2_demand_mpki": 3.308779867648805,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "628.pop2_s-17B": {
+     "speedup": 1.0072762805601663,
+     "ipc": 1.453038774862801,
+     "llc_demand_mpki": 3.69612,
+     "l2_demand_mpki": 5.76069,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "437.leslie3d-273B": {
+     "speedup": 0.9990820105970293,
+     "ipc": 0.6694642058376422,
+     "llc_demand_mpki": 8.57787,
+     "l2_demand_mpki": 8.59975,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "410.bwaves-2097B": {
+     "speedup": 1.0000741847681511,
+     "ipc": 0.7685151728447075,
+     "llc_demand_mpki": 18.351879632962408,
+     "l2_demand_mpki": 18.39435963211281,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "462.libquantum-1343B": {
+     "speedup": 0.9934361071584981,
+     "ipc": 0.3095745092782762,
+     "llc_demand_mpki": 23.7555,
+     "l2_demand_mpki": 23.76371,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "450.soplex-247B": {
+     "speedup": 1.0131730410828503,
+     "ipc": 0.2606612584547661,
+     "llc_demand_mpki": 29.7559797024402,
+     "l2_demand_mpki": 39.0603596093964,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    },
+    "429.mcf-217B": {
+     "speedup": 1.0011414622542685,
+     "ipc": 0.16132146480382517,
+     "llc_demand_mpki": 52.95648841130535,
+     "l2_demand_mpki": 53.07484840775455,
+     "llc_back_inval_pki": 0.0,
+     "llc_hier_queries_pki": 0.0
+    }
+   }
+  }
+ }
+]
